@@ -84,6 +84,38 @@ a different numerics arm, for baselines only). A `DM_BF16_DP=1` library serves t
 route of the training repository, delta-matching-train (`https://github.com/cxcscmu/delta-matching-train`);
 `dm_attn_func` refuses it with a clear error, and `build_bf16dp()` on the loaded ops tells the builds apart.
 
+## Sparse absorbed MLA on SM100
+
+`delta_matching.mla.sparse_mla` is an experimental, single-GPU training operator
+for the GLM-5.3-Flash absorbed geometry. It accepts BF16 queries `[1, Q, 64, 512]`,
+a BF16 latent shared by keys and values `[1, K, 512]`, and int32 physical token
+indices `[1, Q, T]`. The default softmax scale is `1/16`. Causal masking aligns
+the ends of the query and key sequences. Output and input gradients are BF16.
+
+```python
+from delta_matching.mla import sparse_mla
+
+output = sparse_mla(absorbed_queries, shared_latent, selected_indices)
+```
+
+Eager first-order autograd uses straight-through gradients on the encoded
+operands. An FP8 statistics pass computes the softmax correction from the
+same encoded operands used by BF16 replay. The latent reduction merges FP16
+chunk updates in FP32, uses FP32 for heavily repeated keys, and retries in
+FP32 after overflow. For gradients with substantial cancellation or a large
+dynamic range, set `accumulation="fp32"` to reduce rounding in the latent
+sum. Both modes use nondeterministic atomics for the latent gradient.
+
+The tested GB200 environment used PyTorch 2.15.0+cu132, Triton 3.9.0, CUTLASS
+DSL 4.8.1 and the pinned FlashAttention-4 source below. Packed replay checks the
+upstream source digest before compiling its FP16 atomic specialization.
+
+```sh
+pip install "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@b2edfab9f8fa81205884cdc9c0b8859cd32934d3#subdirectory=flash_attn/cute"
+python -m pytest tests/test_mla.py
+python -m benchmarks.bench_sparse_mla --lengths 32768 65536
+```
+
 ## Tests and benchmarks
 
 ```bash
