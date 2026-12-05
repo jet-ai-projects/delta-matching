@@ -138,9 +138,12 @@ def _tile(x, prescale=None, mean=None, o=None, delta=None, y=None, s=None, dl=No
         f = _FAST[k] = _tile_fn(D, x, o, mean is not None, prescale is not None, w_off, delta)
     so = o.stride() if o is not None else (0, 0, 0)
     sx = x.stride()
+    # Batch index is zero for B=1. Its unused contiguous stride can exceed
+    # the kernel's signed int32 argument at long contexts.
+    sxb, sob = (0, 0) if B == 1 else (sx[0], so[0])
     f(xp, op, mean.data_ptr() if mean is not None else 0, y.data_ptr(), s.data_ptr(),
-      dl.data_ptr() if dl is not None else 0, wb.data_ptr() if wb is not None else 0, N, H, B, sx[0], sx[1], sx[2],
-      so[0], so[1], so[2], float(prescale) if prescale is not None else 1.0, _stream(x))
+      dl.data_ptr() if dl is not None else 0, wb.data_ptr() if wb is not None else 0, N, H, B, sxb, sx[1], sx[2],
+      sob, so[1], so[2], float(prescale) if prescale is not None else 1.0, _stream(x))
 
 
 def quant_rows(x: torch.Tensor, prescale: float = 1.0, mean: torch.Tensor | None = None):

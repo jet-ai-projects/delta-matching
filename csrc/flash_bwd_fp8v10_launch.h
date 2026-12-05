@@ -122,7 +122,7 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
         static_cast<Element*>(params.ds8_ptr), params.psi_ptr,
         cute::ceil_div(params.seqlen_q, kBlockM), cute::ceil_div(params.seqlen_k, kBlockN),
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
-        params.dbg_cks_ptr
+        params.dbg_cks_ptr, params.kv_psi_only
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
@@ -160,7 +160,7 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
         cudaError_t e_ = cudaGetLastError();
         fprintf(stderr, "[delta_matching hd128] post-launch cudaGetLastError: %s\n", cudaGetErrorString(e_));
     }
-    run_fq8_dq_pass2_fp11_d128<Is_causal>(params, stream);   // pass 2 unchanged (the same dS' tiles + psi contract)
+    if (!params.kv_psi_only) { run_fq8_dq_pass2_fp11_d128<Is_causal>(params, stream); }
 }
 
 
@@ -258,7 +258,7 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         cute::ceil_div(params.seqlen_q, CollectiveMainloop::kBlockMh), cute::ceil_div(params.seqlen_k, kBlockN),   // nbm counts the 64-row dS' / psi tiles
         // ## FP11-M5: pass-0 partial ptr (null in pass 1) + DBG-only slots.
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
-        params.dbg_cks_ptr
+        params.dbg_cks_ptr, params.kv_psi_only
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
@@ -309,6 +309,7 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
 
     // ## V10 (split bwd): pass 2 = the block-scaled dQ GEMM over the dS8
     // tiles pass 1 just stored (stream-ordered behind the main kernel).
+    if (params.kv_psi_only) { return; }
     if constexpr (kHeadDim >= 256) {
     run_fq8_dq_pass2_fp11<Is_causal>(params, stream);
     } else {

@@ -210,13 +210,17 @@ def side_stream(device):
     return SIDE_STREAMS[key]
 
 
-def backward_kv2_path(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity=False):
+def backward_kv2_path(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity=False, *, defer_dq=False):
     """
     The path without a workspace: KV2 for dK / dV and the Mx2 dQ kernel. Both only read the
     quantized inputs, lse and delta and write disjoint outputs, so dQ runs on a side stream after
     KV2 is enqueued and each fills the other's tail SMs; the caller stream joins the side stream
-    before returning. identity runs them serially with the identity build of KV2.
+    before returning by default. With defer_dq, the fourth result is a CUDA event
+    to wait on before using dQ or overwriting any inputs, or None when dQ runs
+    in caller-stream order. Identity runs them serially with the identity build of KV2.
     """
+    if defer_dq and identity:
+        raise ValueError("Deferred dQ is incompatible with the identity diagnostic")
     inputs = (q8, qs, k8, ks, v8, vs, do8, dos, lse, delta)
     if not identity and q8.is_cuda and not is_fake_mode() and not torch.cuda.is_current_stream_capturing():
         main = torch.cuda.current_stream(q8.device)
@@ -226,38 +230,52 @@ def backward_kv2_path(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, iden
         dk, dv, _ = bwd_hd256kv2.kv2_launch(*inputs, causal)
         side.wait_event(ready)
         with torch.cuda.stream(side):
-            side_result = bwd_hd256mx.dm_bwd_hd256mx(*inputs, causal, modes=("dq",))
-        dq = side_result[0]
+            dq, _, _ = bwd_hd256mx.dm_bwd_hd256mx(*inputs, causal, modes=("dq",), omit_unused_outputs=True)
+            if defer_dq:
+                dq_ready = torch.cuda.Event()
+                dq_ready.record(side)
         for t in inputs:
             t.record_stream(side)                           # inputs read on side: no reuse before side is done
             t.record_stream(main)                           # and before KV2 on main is done even if they came from another stream
         dq.record_stream(main)                              # side-allocated dq consumed on main
-        del side_result
+        if defer_dq:
+            return dq, dk, dv, dq_ready
         main.wait_stream(side)
         return dq, dk, dv
-    result = bwd_hd256mx.dm_bwd_hd256mx(*inputs, causal, modes=("dq",))
-    dq = result[0]
-    del result               # the dq-only call's unused dk / dv buffers go back to the allocator before KV2 allocates
+    dq, _, _ = bwd_hd256mx.dm_bwd_hd256mx(*inputs, causal, modes=("dq",), omit_unused_outputs=True)
     dk, dv, extra = bwd_hd256kv2.kv2_launch(*inputs, causal, dbg=16 if identity else 0)
     if identity:
         return dq, dk, dv, extra["hash"]
+    if defer_dq:
+        return dq, dk, dv, None
     return dq, dk, dv
 
 
-def attention_bwd_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity=False):
+def attention_bwd_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity=False, *, defer_dq=False,
+                       recompute=False):
     """
-    (dq (B, N, H, 256), dk, dv (B, N, Hk, 256)) bf16. q8 / do8 (B, N, H, 256) e4m3 with qs / dos (B,
-    H, N / 32) pow2 scales, k8 / v8 (B, N, Hk, 256) e4m3 with ks / vs (B, Hk, N / 32), lse / delta
-    (B, H, N) fp32. identity: also returns (B * H, N, 4) int64 rows whose first two words are the
+    (dq (B, N, H, 256), dk, dv (B, Nk, Hk, 256)) bf16. q8 / do8 (B, N, H, 256) e4m3 with qs / dos (B,
+    H, N / 32) pow2 scales, k8 / v8 (B, Nk, Hk, 256) e4m3 with ks / vs (B, Hk, Nk / 32), lse / delta
+    (B, H, N) fp32. identity also returns (B * H, N, 4) int64 rows whose first two words are the
     fp64 bits of the backward's in-kernel rowsum(dS) and sum |P dP|.
+
+    recompute=True runs KV2 and Mx2 dQ directly, independent of the dS workspace cap.
+    Rectangular noncausal blocks and defer_dq require either recompute=True or a zero
+    cap. defer_dq returns a fourth result and gives the caller ownership of the dQ
+    event dependency. It is incompatible with the identity diagnostic.
     """
+    if defer_dq and (identity or (not recompute and workspace_limit_bytes() != 0)):
+        raise ValueError("Deferred dQ needs recompute=True or a zero dS workspace cap, and no identity diagnostic")
     B, N, H, _ = q8.shape
     Hk = k8.shape[2]
-    heads_per_group, num_q_tiles = H // Hk, N // 128
     causal = bool(causal)
-    chunks = plan_backward_chunks(B, H, Hk, N, causal)
+    rectangular = N != k8.shape[1]
+    if rectangular and (causal or (not recompute and workspace_limit_bytes() != 0)):
+        raise ValueError("Rectangular hd256 backward needs a noncausal block and either recompute=True or a zero dS workspace cap")
+    chunks = None if recompute or rectangular else plan_backward_chunks(B, H, Hk, N, causal)
     if chunks is None:
-        return backward_kv2_path(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity)
+        return backward_kv2_path(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, identity, defer_dq=defer_dq)
+    heads_per_group, num_q_tiles = H // Hk, N // 128
     device = q8.device
     debug_bits = 16 if identity else 0
     opts = bwd_hd256kv2.DmHd256Kv2.DEFAULT_OPTS + " dqt"

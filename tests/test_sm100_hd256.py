@@ -179,6 +179,41 @@ def test_zero_sum_identity(B, N, H, Hk, causal, family):
     assert torch.isfinite(d["delta"]).all() and torch.isfinite(d["lse"]).all()
 
 
+def test_additive_delta_parts_match_full_pass():
+    """Two key shards sum to the full pass's numerator/denominator in one global LSE basis."""
+    from delta_matching.sm100.api_hd256 import dm_fwd_hd256_from_bf16
+    from delta_matching.sm100.pass0_hd256 import dm_delta_hd256
+    from delta_matching.sm100.quant import quant_do_delta
+
+    q, k, v, do = _inputs(2, 512, 8, 2, seed=975)
+    _, lse, (q8, qs, k8, ks, v8, vs, _) = dm_fwd_hd256_from_bf16(q, k, v, causal=False)
+    do8, dos, _ = quant_do_delta(do, None)
+    reference = dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, False)
+    full_num, full_den = dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, False, return_parts=True)
+    torch.testing.assert_close(full_num / full_den, reference, atol=2e-7, rtol=2e-7)
+
+    num = torch.zeros_like(reference)
+    den = torch.zeros_like(reference)
+    for q_start in (0, 256):
+        q_rows = slice(q_start, q_start + 256)
+        q_tiles = slice(q_start // 32, (q_start + 256) // 32)
+        for k_start in (0, 256):
+            k_rows = slice(k_start, k_start + 256)
+            k_tiles = slice(k_start // 32, (k_start + 256) // 32)
+            args = [
+                t.contiguous()
+                for t in (
+                    q8[:, q_rows], qs[..., q_tiles], k8[:, k_rows], ks[..., k_tiles],
+                    v8[:, k_rows], vs[..., k_tiles], do8[:, q_rows], dos[..., q_tiles], lse[..., q_rows],
+                )
+            ]
+            partial_num, partial_den = dm_delta_hd256(*args, False, return_parts=True)
+            num[..., q_rows] += partial_num
+            den[..., q_rows] += partial_den
+    torch.testing.assert_close(den, full_den, atol=2e-7, rtol=2e-7)
+    torch.testing.assert_close(num / den, reference, atol=2e-6, rtol=2e-6)
+
+
 # ------------------------------------------------------------------------------------------------------------------- lockstep
 @pytest.mark.parametrize("B,N,H,Hk,causal", [(1, 2048, 8, 2, True), (1, 1152, 4, 1, False)])
 def test_lockstep_dkdv_and_dq_kernels(B, N, H, Hk, causal):

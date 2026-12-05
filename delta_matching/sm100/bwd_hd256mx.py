@@ -103,8 +103,10 @@ def twins(q8, do8, k8):
 
 
 def dm_bwd_hd256mx(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=0, modes=("dv", "dk", "dq"), tw=None,
-                   knob="", impl=None):
-    """impl per mode: "1" = DmHd256Mx (original schedule), "2" = DmHd256Mx2 (O1 / A1 schedule, bitwise the same values).
+                   knob="", impl=None, omit_unused_outputs=False):
+    """For a dQ-only launch, omit_unused_outputs=True returns None in the dK and dV slots.
+
+    impl per mode: "1" = DmHd256Mx (original schedule), "2" = DmHd256Mx2 (O1 / A1 schedule, bitwise the same values).
     impl "1" / "2" = all modes; a dict mode -> impl; None = env DM_H256_MX_IMPL if set, else IMPL_DEFAULT
     (dq "5" = DmHd256Mx2 + dqopt + causal global LPT order, dv / dk "1"; the api's default dK/dV is KV2)."""
     if impl is None:
@@ -113,17 +115,25 @@ def dm_bwd_hd256mx(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=
     impls = dict(impl) if isinstance(impl, dict) else {m: str(impl) for m in ("dv", "dk", "dq")}
     assert all(v in IMPL_EXTRA or v in ("1", "2") for v in impls.values()), impls
     B, N, H, Dq = q8.shape
-    Hk = k8.shape[2]
-    assert Dq == D and N % 128 == 0 and H % Hk == 0
-    assert qs.shape == (B, H, N // 32) and ks.shape == (B, Hk, N // 32) and dos.shape == qs.shape and vs.shape == ks.shape
+    Bk, Nk, Hk, Dk = k8.shape
+    modes = tuple(modes)
+    dq_only = modes == ("dq",)
+    rectangular = N != Nk
+    assert Dq == Dk == D and B == Bk and H % Hk == 0 and k8.shape == v8.shape
+    assert N > 0 and Nk > 0 and N % 128 == Nk % 128 == 0
+    assert qs.shape == (B, H, N // 32) and ks.shape == (B, Hk, Nk // 32) and dos.shape == qs.shape and vs.shape == ks.shape
+    if rectangular and (causal or not dq_only or impls["dq"] == "1" or dbg & 2):
+        raise ValueError("Rectangular dQ needs a noncausal Mx2 dQ-only launch without quadratic debug dumps")
     dev = q8.device
     causal = bool(causal)
     f8 = torch.float8_e4m3fn
     p = lambda x: x.view(f8).permute(1, 3, 2, 0)        # (B, N, h, D) -> (N, D, h, B)  # noqa: E731
     tt = lambda x: x.view(f8).permute(3, 1, 2, 0)       # (B, N, h, 256) -> (256, N, h, B): MN-major B of the out MMAs  # noqa: E731
     dq = torch.empty(B, N, H, D, device=dev, dtype=torch.bfloat16)
-    dk = torch.empty(B, N, Hk, D, device=dev, dtype=torch.bfloat16)
-    dv = torch.empty(B, N, Hk, D, device=dev, dtype=torch.bfloat16)
+    dk = dv = None
+    if not (dq_only and omit_unused_outputs):
+        dk = torch.empty(B, Nk, Hk, D, device=dev, dtype=torch.bfloat16)
+        dv = torch.empty(B, Nk, Hk, D, device=dev, dtype=torch.bfloat16)
     big = dbg & 2
     L = B * H
     ph = _ph(dev)
@@ -160,6 +170,9 @@ def dm_bwd_hd256mx(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=
             from .dm_bwd_hd256mx2_sm100 import DmHd256Mx2 as cls  # noqa: N813
             key = ("i" + impls[mode],) + key
             extra = dict(IMPL_EXTRA.get(impls[mode], {}))
+            if rectangular:
+                key = key + ("rect",)
+                extra["rectangular"] = True
         _run(key, lambda: cls(mode, causal, kd, knob, ordf=ordf, **extra), ten, lds, [n_t, H, Hk], mode=mode)
         if big or hsh:
             dumps[mode] = dict(dump=dump, codes=codes, sb=sb, hash=hh)

@@ -633,6 +633,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rows;      // [BH, nbn, 2, N] fp32 (pass-1 dS row-sum partials)
         float* const ptr_dbg_rowsabs;   // [BH, nbn, 2, N] fp32 (sum |dS|)
         unsigned int* const ptr_dbg_cks;  // [2, BH, nbm, nbn] u32 (XOR of P~ / dP~ fragment bits)
+        bool const kv_psi_only;
     };
 
     // Device side kernel params
@@ -685,6 +686,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rows;
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
+        bool const kv_psi_only;
     };
 
     static Params
@@ -769,7 +771,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 tma_store_dS8, args.ptr_psi, args.nbm, args.nbn,
                 args.ptr_dltpart, args.ptr_dbg_rows, args.ptr_dbg_rowsabs,
-                args.ptr_dbg_cks};
+                args.ptr_dbg_cks, args.kv_psi_only};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -2137,7 +2139,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     // natural dS' codes (sdS is otherwise dead: the dQ gemm
                     // was its only consumer).  Drained at the next
                     // iteration's PdS wait.
-                    if (!(kAbl & 4) && thread_idx == 0) {
+                    if (!(kAbl & 4) && thread_idx == 0 && !params.kv_psi_only) {
                         Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                             make_shape(Int<kBlockM>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                        params.num_batch * get<2>(params.shape_Q)));
@@ -2472,7 +2474,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 }
                 cutlass::arch::fence_view_async_shared();
                 cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
-                if (thread_idx == 0) {
+                if (thread_idx == 0 && !params.kv_psi_only) {
                     Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                         make_shape(Int<kBlockMh>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                    params.num_batch * get<2>(params.shape_Q)));

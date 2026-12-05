@@ -1,8 +1,8 @@
-"""Host entry of the matched-delta pass 0 (DMPass0Sm100): FA4's _flash_attn_fwd plumbing with the kernel class swapped.
+"""Host entry of the matched-delta pass 0, using FA4 forward dispatch bound to DMPass0Sm100.
 
 dm_delta(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal) -> delta (B, H, N) fp32 =
     sum_j P dP / sum_j P with P = exp2(fma(S, (ks*qs)*log2e, -lse*log2e)), dP = (dO8 V8^T) * (vs*dos)   (dm_common contract)
-Scales, dO codes and lse travel as aux tensors; delta comes back in the LSE output slot.
+Scales, dO codes and lse travel as aux tensors. The LSE output slot holds the delta or its additive numerator.
 """
 import dataclasses
 import os
@@ -14,6 +14,7 @@ from flash_attn.cute import cache_utils
 
 from .dm_pass0_sm100 import DMPass0Sm100
 from .compile_cache_sm100 import compile_env, fingerprint
+from .fa4_dispatch import bind_fa4_forward
 from . import launch_cache_sm100
 from delta_matching.sm100.attention_math_sm100 import b6_m
 _env = launch_cache_sm100.env
@@ -64,7 +65,8 @@ def _aux(t: torch.Tensor, leading_dim: int):
 
 
 def dm_delta(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal: bool, config_override: dict | None = None,
-             exp_variant: str | None = None):
+             exp_variant: str | None = None, *, return_parts: bool = False):
+    """Return head-dim 128 delta, or additive sums in the supplied global LSE basis."""
     if exp_variant is None:
         exp_variant = _env("DM_P0_EXP", "p3_16_0+ma+h2+pf+sq+ts+tl")   # +tl two lanes per row, 4 compute warps/SMSP; +ts double-float TwoSum cross-tile sums; +pf scale prefetch; +sq per-stage specialized code; h2 halves; every exp via dm_bwd_p_pair (MUFU), bitwise the backward's P -> rowsum(dS) = 0 at fp32 round-off
     if b6_m() > 0 and "+b6_" not in exp_variant:
@@ -72,28 +74,36 @@ def dm_delta(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal: bool, config_overrid
     over = dict(FORCE)
     if config_override:
         over.update(config_override)
+    flags = exp_variant.split("+")[1:]
+    if return_parts:
+        if "tl" not in flags or any(flag in flags for flag in ("tr", "pd")):
+            raise ValueError("Additive D128 delta requires the dense tl variant without debug outputs")
+        over["q_stage"] = 2
+        exp_variant += "+ndout"
     aux = [_aux(qs.contiguous(), 2), _aux(ks.contiguous(), 2), _aux(vs.contiguous(), 2), _aux(dos.contiguous(), 2),
            _aux(do8.contiguous().view(torch.uint8), 3), _aux(lse.contiguous(), 2)]
-    if "tr" in exp_variant.split("+")[1:]:
+    if "tr" in flags:
         global TRACE
         TRACE = torch.zeros(64, dtype=torch.int64, device=lse.device)
         aux.append(_aux(TRACE, 0))
-    if "pd" in exp_variant.split("+")[1:]:       # DEBUG: (B, H, N, N) fp32 P dump (last aux)
+    if "pd" in flags:       # DEBUG: (B, H, N, N) fp32 P dump (last aux)
         global PDUMP
         aux.append(_aux(PDUMP, 3))
         aux.append(_aux(DPDUMP, 3))
-    if any(f in exp_variant.split("+")[1:] for f in ("tr", "pd")):
+    if any(f in flags for f in ("tr", "pd")):
         return _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant)[1]
     names = ["qs", "ks", "vs", "dos", "do8", "lse"]
     inp = dict(q8=q8, k8=k8, v8=v8, **{n: t for n, t in zip(names, aux)})
     # the O output of pass 0 is an unused scratch buffer: returned to the fast path (as an output) and dropped here
-    return launch_cache_sm100.call("pass0", inp, (bool(causal), exp_variant, repr(sorted(over.items())), compile_env()),
-                         lambda: _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant), cmp=[1])[1]
+    result = launch_cache_sm100.call(
+        "pass0", inp, (bool(causal), exp_variant, repr(sorted(over.items())), compile_env()),
+        lambda: _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant, return_parts),
+        cmp=[1, 2] if return_parts else [1],
+    )
+    return (result[1], result[2]) if return_parts else result[1]
 
 
-def _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant):
-    orig = (fi.FlashAttentionForwardSm100, fi._flash_attn_fwd.compile_cache, fi.select_fwd_config)
-
+def _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant, return_parts=False):
     def select(inputs):
         try:
             mk = (inputs, exp_variant, tuple(sorted((k, repr(v)) for k, v in over.items())))
@@ -108,7 +118,7 @@ def _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant):
         return cfg
 
     def _select_impl(inputs):
-        cfg = orig[2](inputs)
+        cfg = fi.select_fwd_config(inputs)
         cfg = dataclasses.replace(cfg, **{k: v for k, v in over.items() if hasattr(cfg, k) and k != "registers"})
         regs = over.get("registers", REGS_C3 if "c3" in exp_variant.split("+")[1:] else REGS)
         if "tl" in exp_variant.split("+")[1:]:
@@ -127,14 +137,15 @@ def _dm_delta_slow(q8, k8, v8, aux, causal, over, exp_variant):
             cfg = dataclasses.replace(cfg, registers=dataclasses.replace(cfg.registers, **regs))
         return cfg
 
+    # The additive kernel writes the numerator into the LSE output slot.
+    denominator = (_aux(torch.empty_like(aux[5]), 2),) if return_parts else ()
     with _LOCK:
         cls, cache = _variant(exp_variant)
-        fi.FlashAttentionForwardSm100 = cls
-        fi._flash_attn_fwd.compile_cache = launch_cache_sm100.RecCache(cache)
-        fi.select_fwd_config = select
-        try:
-            o_unused, delta, *_ = fi._flash_attn_fwd(q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
-                                              pack_gqa=False, aux_tensors=aux)
-        finally:
-            fi.FlashAttentionForwardSm100, fi._flash_attn_fwd.compile_cache, fi.select_fwd_config = orig
-    return (o_unused, delta)
+        forward = bind_fa4_forward(
+            launch_cache_sm100.RecCache(cache),
+            FlashAttentionForwardSm100=cls,
+            select_fwd_config=select,
+        )
+        o_unused, lse_out, *_ = forward(q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
+                                       pack_gqa=False, aux_tensors=[*aux, *denominator])
+    return (o_unused, lse_out, *denominator)

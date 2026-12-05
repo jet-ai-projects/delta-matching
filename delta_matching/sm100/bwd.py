@@ -3,14 +3,16 @@ shared FA4 checkout) to run DMBackwardSm100 on fp8 codes, with our delta / LSE i
 passed as aux tensors [qs, ks, vs, dos], bf16 outputs, and no softmax-scale factor on dK (Q codes carry sm)."""
 import inspect
 import math
-import os
+import threading
 
 import torch
 import flash_attn.cute.interface as fi
 from flash_attn.cute import cache_utils
 
 from .dm_bwd_sm100 import DMBackwardSm100
+from .bwd_options import d128_options, use_d128_options
 from .compile_cache_sm100 import compile_env, fingerprint
+from .fa4_dispatch import bind_fa4_postprocess
 from . import launch_cache_sm100
 from delta_matching.sm100.attention_math_sm100 import b6_m
 _env = launch_cache_sm100.env
@@ -24,7 +26,7 @@ _CACHES = {}
 def _dm_bwd_cache():
     """One compile cache per DM_BWD_OPTS string (kernel variant knobs read in DMBackwardSm100.__init__), so A/B
     variants can run in one process."""
-    opts = _env("DM_BWD_OPTS", "")
+    opts = d128_options()
     mk = (opts, compile_env())   # memo keyed on every compile-time input, not only the opts
     if mk not in _CACHES:
         if cache_utils.CUTE_DSL_CACHE_ENABLED:
@@ -36,27 +38,48 @@ def _dm_bwd_cache():
     return _CACHES[mk]
 
 
-_CTX = {}
+class _BackwardThreadState(threading.local):
+    def __init__(self):
+        self.request = {}
+        self.staged = None
+        self.side = {}
+        # (shape, stream) -> reinitializer of a persistent scratch pool.
+        self.fast = {}
+
+
+_THREAD = _BackwardThreadState()
+
+
+def _request():
+    return _THREAD.request
+
+
+def _take_staged(q8, lse):
+    staged, _THREAD.staged = _THREAD.staged, None
+    if staged is None or staged[4] is not lse:
+        return None
+    main = staged[3]
+    if main.device_index != q8.device.index or main.cuda_stream != torch._C._cuda_getCurrentRawStream(main.device_index):
+        return None
+    return staged
 
 
 # ---- scratch prestaging (E1): FA4's host allocates + zero-fills scratch (dq_accum, dpsum, lse_log2, dK/dV accum,
 # semaphores) right before the main kernel. With prestaging, the allocations recorded on the first call of a shape are
 # re-created and zeroed on a side stream while pass 0 runs, so only the delta copy stays on the critical path.
 _REC = {}          # key -> [(kind, shape, dtype)] of torch.empty / torch.zeros calls in the host (recorded once)
-_SIDE = {}
-_PFAST = {}       # host fast path: (key, raw stream) -> re-initialiser of a persistent prestaged scratch pool
 
 
 def _dm_alloc(kind, *shape, dtype=None, device=None, **kw):
     if len(shape) == 1 and isinstance(shape[0], (tuple, list, torch.Size)):
         shape = tuple(shape[0])
-    pool = _CTX.get("pool")
+    pool = _request().get("pool")
     if pool:
         t = pool.pop(0)
         assert tuple(t.shape) == tuple(shape) and t.dtype == dtype, (t.shape, shape, t.dtype, dtype)
         return t
-    rec = _CTX.get("rec")
-    if kind == "z" and dtype == torch.float32 and _fws(_CTX.get("deterministic", True)):
+    rec = _request().get("rec")
+    if kind == "z" and dtype == torch.float32 and _fws(_request().get("deterministic", True)):
         kind = "e"     # dK/dV accum (GQA): the first group head stores (DM fws), no zero-fill
     if rec is not None:
         rec.append((kind, tuple(shape), dtype))
@@ -73,7 +96,7 @@ def _dm_empty(*a, **k):
 
 def _fws(deterministic):
     """dQ first-writer-stores in the kernel (DMBackwardSm100.dm_fws): dq_accum needs no zero-fill."""
-    return bool(deterministic) and "nofws" not in _env("DM_BWD_OPTS", "").split(",")
+    return bool(deterministic) and "nofws" not in d128_options().split(",")
 
 
 _AUTO_MEMO = {}
@@ -81,7 +104,7 @@ _AUTO_MEMO = {}
 
 def _auto_opts(q8, k8, causal=False):
     """Memoized _auto_opts_impl: pure function of the env knobs and the shape."""
-    mk = (_env("DM_BWD_OPTS", ""), _env("DM_B6", ""), _env("DM_NSM", ""),
+    mk = (d128_options(), _env("DM_B6", ""), _env("DM_NSM", ""),
           q8.shape[1], q8.shape[2], k8.shape[2], bool(causal), q8.device.index)
     r = _AUTO_MEMO.get(mk)
     if r is None:
@@ -94,7 +117,7 @@ def _auto_opts_impl(q8, k8, causal=False):
     fp32 dK/dV accumulation across the qh query-head CTAs + postprocess; loop the group inside one CTA instead (dK/dV
     in TMEM, stored once). Long causal sequences lose (4x longer tiles -> tail), so only N <= gloopN (default 4096).
     'nogloop' disables, 'gloop' forces."""
-    ol = [o for o in _env("DM_BWD_OPTS", "").split(",") if o]
+    ol = [o for o in d128_options().split(",") if o]
     if b6_m() > 0 and not any(o.startswith("b6=") for o in ol):
         ol = ol + [f"b6={b6_m()}"]   # same DM_B6 as pass 0 (bitwise-identical P)
     # DM dsqw: dS tile amax / scale / e4m3 / stores / exchange on a dedicated warpgroup (bitwise);
@@ -155,14 +178,14 @@ def dm_bwd_prestage(q8, k8, lse, causal: bool, deterministic=True):
         return False
     dev = q8.device.index
     if launch_cache_sm100.ENABLED:
-        f = _PFAST.get((key, torch._C._cuda_getCurrentRawStream(dev)))
+        f = _THREAD.fast.get((key, torch._C._cuda_getCurrentRawStream(dev)))
         if f is not None:
             f(lse)
             return True
     main = torch.cuda.current_stream(dev)
-    side = _SIDE.get(dev)
+    side = _THREAD.side.get(dev)
     if side is None:
-        side = _SIDE[dev] = torch.cuda.Stream(device=q8.device)
+        side = _THREAD.side[dev] = torch.cuda.Stream(device=q8.device)
     side.wait_stream(main)          # lse ready; memory freed on main is reusable
     N = lse.shape[-1]
     with torch.cuda.stream(side):
@@ -178,9 +201,9 @@ def dm_bwd_prestage(q8, k8, lse, causal: bool, deterministic=True):
         ev.record(side)
     for t in pool:
         t.record_stream(main)
-    _CTX["staged"] = (key, pool, ev, main)
+    _THREAD.staged = (key, pool, ev, main, lse)
     if launch_cache_sm100.ENABLED:
-        _PFAST[(key, main.cuda_stream)] = _reuse_fn(key, rec, pool, main, side, N, deterministic)
+        _THREAD.fast[(key, main.cuda_stream)] = _reuse_fn(key, rec, pool, main, side, N, deterministic)
     return True
 
 
@@ -197,7 +220,6 @@ def _reuse_fn(key, rec, pool, main, side, N, deterministic):
     setst = torch._C._cuda_setStream
     sa = dict(stream_id=side.stream_id, device_index=side.device_index, device_type=side.device_type)
     ma = dict(stream_id=main.stream_id, device_index=main.device_index, device_type=main.device_type)
-    staged = (key, pool, ev, main)
 
     def f(lse):
         ev_in.record(main)
@@ -211,25 +233,25 @@ def _reuse_fn(key, rec, pool, main, side, N, deterministic):
             ev.record(side)
         finally:
             setst(**ma)
-        _CTX["staged"] = staged
+        _THREAD.staged = (key, pool, ev, main, lse)
     return f
 
 
 def _dm_bwd_preprocess(out, dout, dpsum, lse, lse_log2, dq_accum, *args, fake_mode=False, **kw):
-    """Replaces FA4's preprocess: dpsum <- our delta (_CTX), lse_log2 <- lse * log2e, dq_accum <- 0."""
+    """Replaces FA4's preprocess: dpsum <- our delta (_request()), lse_log2 <- lse * log2e, dq_accum <- 0."""
     if fake_mode:
         return
-    delta = _CTX["delta"]
+    delta = _request()["delta"]
     N = lse.shape[-1]
-    if _CTX.get("prestaged"):
-        torch.cuda.current_stream().wait_event(_CTX["prestaged"])
+    if _request().get("prestaged"):
+        torch.cuda.current_stream().wait_event(_request()["prestaged"])
         dpsum[..., :N].copy_(delta)
         return
     dpsum[..., :N].copy_(delta)
     dpsum[..., N:].zero_()
     lse_log2[..., :N].copy_(lse * LOG2E)
     lse_log2[..., N:].zero_()
-    if dq_accum is not None and not _fws(_CTX.get("deterministic", True)):
+    if dq_accum is not None and not _fws(_request().get("deterministic", True)):
         dq_accum.zero_()
 
 
@@ -241,7 +263,7 @@ def _patched_source():
          'assert q.dtype == torch.float8_e4m3fn, "dm: fp8 codes expected"'),
         ("assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype, (", "assert True, ("),
         ("out_torch_dtype = q.dtype", "out_torch_dtype = torch.bfloat16"),
-        ("dq = torch.empty_like(q)", "dq = _CTX['dq'] if _CTX.get('dq') is not None else torch.empty_like(q, dtype=torch.bfloat16)"),
+        ("dq = torch.empty_like(q)", "dq = _request()['dq'] if _request().get('dq') is not None else torch.empty_like(q, dtype=torch.bfloat16)"),
         ("dk = torch.empty_like(k)", "dk = torch.empty_like(k, dtype=torch.bfloat16)"),
         ("dv = torch.empty_like(v)", "dv = torch.empty_like(v, dtype=torch.bfloat16)"),
         ("    _bwd_preprocess(\n        out, dout,", "    _dm_bwd_preprocess(\n        out, dout,"),
@@ -254,15 +276,15 @@ def _patched_source():
          "    else:\n        dQ_semaphore = None\n"
          "    if dQ_semaphore is not None and _dm_tconv():\n"
          "        _dm_tcq = torch.zeros(1 + 2 * (dQ_semaphore.numel() // dQ_semaphore.shape[-1]), dtype=torch.int32, device=device)\n"
-         "        _CTX['tcq_cur'] = _dm_tcq\n"
+         "        _request()['tcq_cur'] = _dm_tcq\n"
          "        aux_tensors = list(aux_tensors[:4]) + [_dm_tcq] + list(aux_tensors[4:])\n"),
         # rw8k tconv: hand each postprocess call its readiness semaphore (det dQ / dK / dV lock counters)
         ("        _bwd_postprocess_convert(\n            dq_accum, dq,",
-         "        _CTX['dm_sem'] = ('q', dQ_semaphore, causal, qhead_per_kvhead, cluster_size * tile_n)\n        _bwd_postprocess_convert(\n            dq_accum, dq,"),
+         "        _request()['dm_sem'] = ('q', dQ_semaphore, causal, seqlen_k, cluster_size * tile_n)\n        _bwd_postprocess_convert(\n            dq_accum, dq,"),
         ("            _bwd_postprocess_convert(\n                dk_accum, dk,",
-         "            _CTX['dm_sem'] = ('kv', dK_semaphore, causal, qhead_per_kvhead, cluster_size * tile_n)\n            _bwd_postprocess_convert(\n                dk_accum, dk,"),
+         "            _request()['dm_sem'] = ('kv', dK_semaphore, causal, qhead_per_kvhead, cluster_size * tile_n)\n            _bwd_postprocess_convert(\n                dk_accum, dk,"),
         ("            _bwd_postprocess_convert(\n                dv_accum, dv,",
-         "            _CTX['dm_sem'] = ('kv', dV_semaphore, causal, qhead_per_kvhead, cluster_size * tile_n)\n            _bwd_postprocess_convert(\n                dv_accum, dv,"),
+         "            _request()['dm_sem'] = ('kv', dV_semaphore, causal, qhead_per_kvhead, cluster_size * tile_n)\n            _bwd_postprocess_convert(\n                dv_accum, dv,"),
         ("dKV_postprocess = qhead_per_kvhead > 1 and not use_dedicated_hd256_kernel and not bwd_pack_gqa",
          "dKV_postprocess = qhead_per_kvhead > 1 and not use_dedicated_hd256_kernel and not bwd_pack_gqa and not _dm_gloop()"),
         ("            q.detach(),\n            k.detach(),\n            v.detach(),\n            dout,\n",
@@ -289,7 +311,7 @@ def _dm_cfg(config):
     """bwd config overrides: no pack_gqa; DM_BWD_OPTS spt0 / spt1 force the deterministic dQ lock order."""
     import dataclasses
     over = dict(pack_gqa=False)
-    opts = _env("DM_BWD_OPTS", "").split(",")
+    opts = d128_options().split(",")
     if "spt0" in opts:
         over["spt"] = False
     if "spt1" in opts:
@@ -305,25 +327,26 @@ def _dm_cfg(config):
 _ns = dict(vars(fi))
 def _dm_post_convert(acc, out, *a, **k):
     """FA4 postprocess wrapper: skipped for dQ when the kernel's last writer already wrote bf16 dQ (DM lwc)."""
-    sem = _CTX.pop("dm_sem", None)
-    if _CTX.get("dq") is not None and out is _CTX["dq"]:
+    sem = _request().pop("dm_sem", None)
+    if _request().get("dq") is not None and out is _request()["dq"]:
         return
     if _env("DM_RW8K_SEMDUMP", "0") == "1" and sem is not None and sem[1] is not None and not k.get("fake_mode", False):
-        _CTX.setdefault("semdump", []).append(sem[1])   # DEBUG (rw8k): readiness counters after the call
-    if (sem is not None and sem[1] is not None and sem[0] == "q" and "tconv" in _env("DM_BWD_OPTS", "").split(",")
+        _request().setdefault("semdump", []).append(sem[1])   # DEBUG (rw8k): readiness counters after the call
+    if (sem is not None and sem[1] is not None and sem[0] == "q" and "tconv" in d128_options().split(",")
             and _env("DM_TCONV_OFF", "0") != "1"):   # DM_TCONV_OFF=1: DEBUG, serial FA4 postprocess (isolates bwd main)
         # rw8k tconv: PDL tail converter (tailconv.py): same conversion, each tile as soon as its det counter is final
         from .attention_bwd_dq_convert_hd128_sm100 import convert_dq_tail
-        _, sem_t, causal_, _, ctn = sem
-        return convert_dq_tail(sem_t, acc, out, *a, dm_causal=bool(causal_), dm_ctn=int(ctn), queue=_CTX["tcq_cur"], **k)
+        _, sem_t, causal_, seqlen_k, ctn = sem
+        return convert_dq_tail(sem_t, acc, out, *a, dm_causal=bool(causal_), dm_ctn=int(ctn),
+                               seqlen_k=seqlen_k, queue=_request()["tcq_cur"], **k)
     return _ORIG_POST(acc, out, *a, **k)
 
 
-_ORIG_POST = fi._bwd_postprocess_convert
-_ns.update(_bwd_postprocess_convert=_dm_post_convert, _CTX=_CTX)
+_ORIG_POST = bind_fa4_postprocess(launch_cache_sm100.RecCache(fi._bwd_postprocess_convert.compile_cache))
+_ns.update(_bwd_postprocess_convert=_dm_post_convert, _request=_request)
 def _dm_gloop():
     """DM_BWD_OPTS gloop (GQA): dK/dV kept in TMEM across the query-head group, stored directly (no dKV postprocess)."""
-    return "gloop" in _env("DM_BWD_OPTS", "").split(",")
+    return "gloop" in d128_options().split(",")
 
 
 _ns.update(_dm_gloop=_dm_gloop)
@@ -331,7 +354,7 @@ _ns.update(_dm_gloop=_dm_gloop)
 
 def _dm_tconv():
     """DM_BWD_OPTS tconv (rw8k): PDL tail converter for dQ (tailconv.py)."""
-    return "tconv" in _env("DM_BWD_OPTS", "").split(",")
+    return "tconv" in d128_options().split(",")
 
 
 _ns.update(_dm_tconv=_dm_tconv)
@@ -345,21 +368,38 @@ FORCE = dict(pack_gqa=False)
 def dm_bwd_main(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal: bool, sm: float, deterministic=True, trace=None):
     """Main backward pass. q8 (B,N,H,D) e4m3 (sm baked), k8/v8 (B,N,Hk,D), do8 (B,N,H,D) e4m3; scales (B,H|Hk,N/32) fp32
     pow2; lse (B,H,N) natural; delta (B,H,N) fp32 in dP units. Returns dq, dk, dv bf16 (dk/dv per KV head)."""
+    outer = _THREAD.request
+    _THREAD.request = {}
+    try:
+        with use_d128_options(d128_options()):
+            return _run_backward(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, sm, deterministic, trace)
+    finally:
+        semaphores = _THREAD.request.get("semdump")
+        _THREAD.request = outer
+        if semaphores:
+            outer.setdefault("semdump", []).extend(semaphores)
+
+
+def _run_backward(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, sm, deterministic, trace):
+    st = _take_staged(q8, lse)
+    state = _request()
+    raw_opts = d128_options().split(",")
+    effective = _auto_opts(q8, k8, causal)
+    options = effective.split(",")
     aux = [qs.contiguous(), ks.contiguous(), vs.contiguous(), dos.contiguous()]
     # DM d3nh precondition (MMA-warp opaque zero = loop counter >> 30): per-tile main-loop trip count < 2^30
     assert (q8.shape[1] // 128 + 1) * max(1, q8.shape[2] // k8.shape[2]) < 2 ** 30, "d3nh: main-loop trip count >= 2^30"
-    if "tconv" in _auto_opts(q8, k8, causal).split(",") and deterministic:
-        assert trace is None and not any(o in _env("DM_BWD_OPTS", "").split(",") for o in ("lwc", "trace")), \
+    if "tconv" in options and deterministic:
+        assert trace is None and not any(o in raw_opts for o in ("lwc", "trace")), \
             "tconv: det only, aux[4] = readiness queue (no trace / lwc)"
-    if "lwc" in _env("DM_BWD_OPTS", "").split(","):
+    if "lwc" in raw_opts:
         assert trace is None and deterministic and abs(sm - q8.shape[-1] ** -0.5) < 1e-12, "lwc: det, sm = D^-0.5, no trace"
-        _CTX["dq"] = torch.empty(q8.shape, dtype=torch.bfloat16, device=q8.device)
-        aux.append(_CTX["dq"])
-    _ao = _auto_opts(q8, k8, causal)
-    if "pdyn" in _ao.split(","):
+        state["dq"] = torch.empty(q8.shape, dtype=torch.bfloat16, device=q8.device)
+        aux.append(state["dq"])
+    if "pdyn" in options:
         # DM pdyn: claim counter for the dynamic persistent scheduler (last aux tensor), zeroed per launch
-        _CTX["pdyn_ctr"] = torch.zeros(1, dtype=torch.int32, device=q8.device)
-    if trace is not None and "rsdbg" in _env("DM_BWD_OPTS", ""):
+        state["pdyn_ctr"] = torch.zeros(1, dtype=torch.int32, device=q8.device)
+    if trace is not None and "rsdbg" in raw_opts:
         if isinstance(trace, (tuple, list)):   # (rs, pdump (B, H, N, N) fp32) with DM_BWD_OPTS=rsdbg,pdump
             aux.extend(trace)
         else:
@@ -367,15 +407,22 @@ def dm_bwd_main(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal: bool, sm: 
         trace = None
     if trace is not None:          # int64 (16,) accumulators of MMA-warp wait cycles (DM_BWD_OPTS must contain 'trace')
         aux.append(trace)
-    if "pdyn" in _ao.split(","):
-        aux.append(_CTX.pop("pdyn_ctr"))
-    _CTX["delta"] = delta
-    _CTX["deterministic"] = deterministic
+    if "pdyn" in options:
+        aux.append(state.pop("pdyn_ctr"))
+    state["delta"] = delta
+    state["deterministic"] = deterministic
     key = _key(q8, k8, causal, deterministic)
-    st = _CTX.pop("staged", None)
     lse_c = lse.contiguous()
-    if (st is not None and st[0] == key and trace is None and launch_cache_sm100.ENABLED and "lwc" not in _ao.split(",")
-            and "pdyn" not in _ao.split(",")):
+    def launch():
+        with use_d128_options(effective):
+            outputs = _dm_flash_attn_bwd(q8, k8, v8, do8, do8, lse_c, softmax_scale=sm, causal=causal,
+                                         deterministic=deterministic, aux_tensors=aux)[:3]
+        assert not state.get("pool"), "prestaged scratch not fully consumed"
+        return tuple(outputs)
+
+    debug_postprocess = _env("DM_TCONV_OFF", "0") == "1" or _env("DM_RW8K_SEMDUMP", "0") == "1"
+    can_prestage = st is not None and st[0] == key and trace is None
+    if can_prestage and launch_cache_sm100.ENABLED and not debug_postprocess and not {"lwc", "pdyn"}.intersection(options):
         pool, ev, mst = st[1], st[2], st[3]
         N = lse.shape[-1]
 
@@ -387,53 +434,26 @@ def dm_bwd_main(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal: bool, sm: 
                    **{f"aux{i}": t for i, t in enumerate(aux)}, **{f"pool{i}": t for i, t in enumerate(pool)})
 
         def slow():
-            _CTX["pool"], _CTX["prestaged"] = list(pool), ev
-            opts0_ = _env("DM_BWD_OPTS", "")
-            os.environ["DM_BWD_OPTS"] = _ao
-            pc = fi._bwd_postprocess_convert.compile_cache
-            fi._bwd_postprocess_convert.compile_cache = launch_cache_sm100.RecCache(pc)
-            from . import attention_bwd_dq_convert_hd128_sm100 as dq_convert   # record the converter launches too
-            if dq_convert.COMPILE_CACHE is None:
-                dq_convert.COMPILE_CACHE = dq_convert.make_compile_cache()
-            tcc = dq_convert.COMPILE_CACHE
-            dq_convert.COMPILE_CACHE = launch_cache_sm100.RecCache(tcc)
+            state["pool"], state["prestaged"] = list(pool), ev
             try:
-                r = _dm_flash_attn_bwd(q8, k8, v8, do8, do8, lse_c, softmax_scale=sm, causal=causal,
-                                       deterministic=deterministic, aux_tensors=aux)[:3]
-                assert not _CTX.get("pool"), "prestaged scratch not fully consumed"
-                return tuple(r)
+                return launch()
             finally:
-                fi._bwd_postprocess_convert.compile_cache = pc
-                dq_convert.COMPILE_CACHE = tcc
-                os.environ["DM_BWD_OPTS"] = opts0_
-                _CTX.pop("pool", None)
-                _CTX.pop("prestaged", None)
+                state.pop("pool", None)
+                state.pop("prestaged", None)
+
         def reset():        # verification call: re-initialise the scratch pool the slow path consumed (as a prestage)
-            _PFAST[(key, mst.cuda_stream)](lse)
-            s2 = _CTX.pop("staged")
+            _THREAD.fast[(key, mst.cuda_stream)](lse)
+            s2 = _take_staged(q8, lse)
             mst.wait_event(s2[2])
 
-        return launch_cache_sm100.call("bwd", inp, (key, _ao, float(sm), bool(deterministic), compile_env()), slow, pre=pre, reset=reset,
+        return launch_cache_sm100.call("bwd", inp, (key, effective, float(sm), bool(deterministic), compile_env()), slow, pre=pre, reset=reset,
                              loose=() if deterministic else ((0, 1, 2) if q8.shape[2] > k8.shape[2] else (0,)))   # nd: dQ unordered; dK/dV only for GQA (MHA nd dK/dV stay bitwise)
-    opts0 = _env("DM_BWD_OPTS", "")
-    os.environ["DM_BWD_OPTS"] = _ao     # kernel knobs + compile cache follow the effective opts
-    if st is not None and st[0] == key and trace is None:
-        _CTX["pool"], _CTX["prestaged"] = list(st[1]), st[2]
+    if can_prestage:
+        state["pool"], state["prestaged"] = list(st[1]), st[2]
     elif key not in _REC and not isinstance(q8, torch._subclasses.fake_tensor.FakeTensor):
-        _CTX["rec"] = []
-    try:
-        dq, dk, dv = _dm_flash_attn_bwd(
-            q8, k8, v8, do8, do8, lse.contiguous(), softmax_scale=sm, causal=causal,
-            deterministic=deterministic, aux_tensors=aux)[:3]
-        if _CTX.get("rec") is not None:
-            r = _CTX["rec"]
-            if len(r) >= 3 and all(x[0] == "e" and x[2] == torch.float32 for x in r[:3]):
-                _REC[key] = r
-        assert not _CTX.get("pool"), "prestaged scratch not fully consumed"
-    finally:
-        os.environ["DM_BWD_OPTS"] = opts0
-        _CTX.pop("dq", None)
-        _CTX.pop("rec", None)
-        _CTX.pop("pool", None)
-        _CTX.pop("prestaged", None)
-    return dq, dk, dv
+        state["rec"] = []
+    outputs = launch()
+    recorded = state.get("rec")
+    if recorded is not None and len(recorded) >= 3 and all(x[0] == "e" and x[2] == torch.float32 for x in recorded[:3]):
+        _REC[key] = recorded
+    return outputs

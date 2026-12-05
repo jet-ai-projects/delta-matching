@@ -78,7 +78,8 @@ class DMPass0Hd256Sm100:
     over all D, so the scales sit on the MMAs' non-contraction dims and multiply the fp32 accumulator after the plain
     MMA. P / c / dP-scale from attention_math_sm100.dm_mx256_*; num += P*(dP*a), den += P with per-lane TwoSum
     cross-tile sums and one fp64 combine; delta = num / den written to mLSE (B, H, N).
-    aux_data.tensors = [qs, ks, vs, dos, dO8 (uint8 view, (B,N,H,D)), lse (B,H,N) natural]."""
+    aux_data.tensors = [qs, ks, vs, dos, dO8 (uint8 view, (B,N,H,D)), lse (B,H,N) natural],
+    optionally followed by (B,H,N) output buffers for the numerator and denominator."""
 
 
     def __init__(
@@ -1107,6 +1108,9 @@ class DMPass0Hd256Sm100:
                 delta = Float32(tn64 / td64) if td64 != Float64(0.0) else Float32(0.0)
                 if row < seqlen.seqlen_q:
                     mLSE[row, head_idx, batch_idx] = delta
+                    if const_expr(len(aux) == 8):
+                        aux[6][batch_idx, head_idx, row] = Float32(tn64)
+                        aux[7][batch_idx, head_idx, row] = Float32(td64)
             work_tile = tile_scheduler.advance_to_next_work()
 
     def load_Q(

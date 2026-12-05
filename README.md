@@ -84,13 +84,67 @@ a different numerics arm, for baselines only). A `DM_BF16_DP=1` library serves t
 route of the training repository, delta-matching-train (`https://github.com/cxcscmu/delta-matching-train`);
 `dm_attn_func` refuses it with a clear error, and `build_bf16dp()` on the loaded ops tells the builds apart.
 
+## Context parallelism
+
+`delta_matching.context_parallel.matched_attention` accepts a caller-owned PyTorch
+process group and BF16 tensors in `[batch, local_tokens, heads, head_dim]` layout.
+It uses causal zigzag self-attention with grouped-query heads at dimensions 128
+and 256 on Hopper SM90 and Blackwell SM100.
+
+For a Blackwell-only installation, build the Python package without the Hopper
+extension. See the [SM100 build guide](delta_matching/sm100/README.md) for the
+CuTe DSL and FlashAttention runtime requirements. The context-parallel path was
+tested with PyTorch 2.15.0+cu132 on both architectures.
+
+```bash
+DM_BUILD_SM100_ONLY=1 python -m pip install --no-build-isolation .
+```
+
+Select the CUDA device for each rank before initializing NCCL and calling the
+operator. The example assumes an initialized process group and full-length
+projections on the rank's CUDA device.
+
+```python
+import torch.distributed as dist
+from delta_matching.context_parallel import matched_attention, zigzag_indices
+
+rank = dist.get_rank(cp_group)
+size = dist.get_world_size(cp_group)
+indices = zigzag_indices(rank, size, q_full.shape[1], q_full.device)
+local_out = matched_attention(
+    q_full.index_select(1, indices), k_full.index_select(1, indices), v_full.index_select(1, indices),
+    group=cp_group,
+)
+```
+
+A framework with zigzag-sharded tokens can pass its local projections directly.
+Each shard contains two equal-length spans in the order returned by
+`zigzag_indices`, using rank numbers within the CP group. Local tensor shapes
+must agree across ranks. All members must call the operator and its backward in
+the same order. Pass `group=None` to use WORLD after distributed initialization,
+or a single rank when distributed is uninitialized.
+
+| Local token count must be a multiple of | D128 | D256 |
+| --- | ---: | ---: |
+| SM100 | 256 | 256 |
+| SM90 with CP1 | 256 | 128 |
+| SM90 with CP greater than one | 512 | 256 |
+
+Keep the group alive through backward. The output is the local zigzag shard.
+The caller handles any output gathering and parameter gradient synchronization.
+Forward saves the local encoded Q/K/V and log-sum-exp. Backward replays
+encoded K/V to compute matched delta and gradients, and uses workspace-free dS
+recomputation on SM90 and D256 SM100. The same API supports first-order
+`torch.compile(matched_attention, fullgraph=True)` with CUDA Graph capture
+disabled for the CP custom operators.
+
 ## Tests and benchmarks
 
 ```bash
 pip install pytest
-python -m pytest tests/   # fp32 reference (both modes, both head dims, MHA and GQA, causal and full), determinism, the mode
-                          # identities, the two backward routes, the head-group split (bitwise), the API contract, the op
-                          # checks, torch.compile and CUDA-graph capture; needs a Hopper GPU (skipped elsewhere)
+python -m pytest tests/   # all applicable tests for the installed runtime and device
+python -m pytest tests/test_sm100.py tests/test_sm100_hd128_rectangular.py tests/test_sm100_hd256.py
+python -m pytest tests/test_context_parallel_compile.py   # graph tests with stand-in kernels and an SM100 layout test
 python benchmarks/bench.py --D 128 --N 8192   # ms per forward and per forward+backward, against flash-attention if installed
 ```
 
@@ -99,7 +153,7 @@ python benchmarks/bench.py --D 128 --N 8192   # ms per forward and per forward+b
 
 ## Memory, long context, CUDA graphs
 
-The backward materializes its dS' tiles in e4m3 over `batch * nheads * seqlen^2` bytes per call (1 GiB at batch 1,
+The standalone Hopper backward materializes its dS' tiles in e4m3 over `batch * nheads * seqlen^2` bytes per call (1 GiB at batch 1,
 16 heads, seqlen 8192; 64 GiB at 64k). When that would exceed `DM_BWD_WS_LIMIT_GB`, the backward runs per KV-head group
 or per query head (and takes the matched delta per group); the result is bitwise the single call's. The first call for a
 new shape runs host-side self-checks and builds cached tables, so warm up every shape before capturing a CUDA graph

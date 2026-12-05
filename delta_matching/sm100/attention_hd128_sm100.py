@@ -2,11 +2,10 @@
 Delta-Matching attention at head_dim 128 on sm100: the autograd glue around the
 producers, the forward, pass 0 and the backward.
 """
-import os
-
 import torch
 
 from delta_matching.sm100.bwd import dm_bwd_main, dm_bwd_prestage
+from delta_matching.sm100.bwd_options import d128_options, use_d128_options
 from delta_matching.sm100.fwd import dm_fwd
 from delta_matching.sm100.launch_cache_sm100 import env
 from delta_matching.sm100.pass0 import dm_delta
@@ -76,13 +75,10 @@ def attention_debug_hd128(q, k, v, do, causal=True, mode="matched", identity=Fal
         B, N, H, _ = q8.shape
         sums = torch.zeros(B, H, N, 2, device=q8.device, dtype=torch.float64)
         # the identity build of the backward (same arithmetic) accumulates rowsum(dS) and sum |P dP| into sums
-        opts = env("DM_BWD_OPTS", "")
-        os.environ["DM_BWD_OPTS"] = ",".join([o for o in opts.split(",") if o] + ["rsdbg"])
-        try:
+        opts = [option for option in d128_options().split(",") if option]
+        with use_d128_options(",".join([*opts, "rsdbg"])):
             deterministic = deterministic_default() if deterministic is None else bool(deterministic)
             dm_bwd_main(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, SOFTMAX_SCALE, trace=sums, deterministic=deterministic)
-        finally:
-            os.environ["DM_BWD_OPTS"] = opts
         out["rowsum_dS"] = sums[..., 0].float().contiguous()
         out["sum_abs_PdP"] = sums[..., 1].float().contiguous()
     return out

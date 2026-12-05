@@ -283,7 +283,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     at::Tensor ws = at::Tensor(),
     at::Tensor dq_out = at::Tensor(),
     at::Tensor dk_out = at::Tensor(),
-    at::Tensor dv_out = at::Tensor()
+    at::Tensor dv_out = at::Tensor(),
+    at::Tensor* psi_out = nullptr
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
     bool const ring = dq_acc.defined();
@@ -308,7 +309,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     TORCH_CHECK(int64_t(batch_size) * num_heads <= 65535, "delta_matching bwd: batch * heads must be at most 65535");
     TORCH_CHECK(v8.size(2) == num_heads_k && num_heads % num_heads_k == 0,
                 "delta_matching bwd: k8/v8 heads must divide q8 heads (native GQA)");
-    TORCH_CHECK(kt8.size(0) == batch_size && kt8.size(1) == num_heads_k && kt8.size(2) == head_size && kt8.size(3) == seqlen_k,
+    TORCH_CHECK((psi_out != nullptr && !kt8.defined()) || (kt8.defined() && kt8.size(0) == batch_size
+                && kt8.size(1) == num_heads_k && kt8.size(2) == head_size && kt8.size(3) == seqlen_k),
                 "delta_matching bwd: kt8 must be (b, h_k, d, s_k)");
     TORCH_CHECK(k8s.size(1) == num_heads_k && v8s.size(1) == num_heads_k && q8s.size(1) == num_heads && do8s.size(1) == num_heads,
                 "delta_matching bwd: scale head counts (q/do: h, k/v: h_k)");
@@ -343,6 +345,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     for (auto const& t : {q8s, k8s, v8s, do8s, lse, delta}) { TORCH_CHECK(t.is_contiguous()); }
     // The twins: s unit-stride, every other stride a 16-byte multiple (the TMA descriptors take the strides).
     for (auto const& t : {kt8, qt8, dot8}) {
+        if (!t.defined()) { continue; }
         TORCH_CHECK(t.stride(3) == 1 && t.stride(2) % 16 == 0 && dm_twin_stride(t, 1) % 16 == 0 && dm_twin_stride(t, 0) % 16 == 0,
                     "delta_matching bwd: twins need s unit-stride and 16-byte multiple strides");
     }
@@ -358,7 +361,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     TORCH_CHECK(!dk_out.defined() || out_ok(dk_out, seqlen_k), "delta_matching bwd_fp8_tw: dk must be bf16 (b, s_k, h, d) contiguous");
     TORCH_CHECK(!dv_out.defined() || out_ok(dv_out, seqlen_k), "delta_matching bwd_fp8_tw: dv must be bf16 (b, s_k, h, d) contiguous");
     at::Tensor dq = dq_out.defined() ? dq_out
-                  : ring ? torch::empty({1, 1, 1, 1}, opts.dtype(at::kBFloat16))
+                  : (ring || psi_out != nullptr) ? torch::empty({1, 1, 1, 1}, opts.dtype(at::kBFloat16))
                          : torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts.dtype(at::kBFloat16));
     at::Tensor dk = dk_out.defined() ? dk_out : torch::empty({batch_size, seqlen_k, num_heads, head_size}, opts.dtype(at::kBFloat16));
     at::Tensor dv = dv_out.defined() ? dv_out : torch::empty({batch_size, seqlen_k, num_heads, head_size}, opts.dtype(at::kBFloat16));
@@ -378,7 +381,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     // ## M23 HALFPSI: at head_dim 128 pass 1 publishes one psi per (tile, warpgroup half): [BH, nbm, nbn, 2].
     int const npsi_t = (FA3FP11_HALFPSI && head_size == 128) ? 2 : 1;
     at::Tensor ds8, psi;
-    if (ws.defined()) {   // ## WS: [ds8 tiles | psi] carved from the caller's buffer (layout = the two torch::empty below)
+    if (psi_out != nullptr) {
+        // Pass 1 still constructs a TMA descriptor but issues no dS stores.
+        ds8 = torch::empty({16}, opts);
+        psi = torch::empty({int64_t(batch_size) * num_heads, nbm, nbn, npsi_t}, opts.dtype(at::kFloat));
+        *psi_out = psi;
+    } else if (ws.defined()) {   // ## WS: [ds8 tiles | psi] carved from the caller's buffer (layout = the two torch::empty below)
         int64_t const nds8 = int64_t(batch_size) * num_heads * nbm * nbn * 64 * kbn;
         int64_t const npsi = int64_t(batch_size) * num_heads * nbm * nbn * npsi_t;
         TORCH_CHECK(ws.scalar_type() == at::kByte && ws.is_contiguous() && ws.device() == q8.device()
@@ -416,9 +424,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     params.v_row_stride = v8.stride(1); params.v_head_stride = v8.stride(2); params.v_batch_stride = v8.stride(0);
     params.do_row_stride = dout8.stride(1); params.do_head_stride = dout8.stride(2); params.do_batch_stride = dout8.stride(0);
     params.dq_ptr = dq.data_ptr(); params.dk_ptr = dk.data_ptr(); params.dv_ptr = dv.data_ptr();
-    // head_dim 256 pass 2 stores dQ rows as 16-B vectors (fq8_dq_pass2.h epilogue)
-    // (ring: dq is a 1-element stand-in, pass 2 writes dq_acc instead)
-    TORCH_CHECK(ring || head_size != 256 || (reinterpret_cast<uintptr_t>(dq.data_ptr()) % 16 == 0 && dq.stride(1) % 8 == 0 && dq.stride(3) == 1),
+    // D256 pass 2 stores dQ rows as 16-B vectors. The ring writes dq_acc
+    // instead, and the KV/psi-only launch leaves dQ to the recompute kernel.
+    TORCH_CHECK(ring || psi_out != nullptr || head_size != 256 ||
+                (reinterpret_cast<uintptr_t>(dq.data_ptr()) % 16 == 0 && dq.stride(1) % 8 == 0 && dq.stride(3) == 1),
                 "bwd: head_dim 256 dq needs 16-B aligned rows (row stride % 8 elements)");
     params.dq_row_stride = dq.stride(1); params.dq_head_stride = dq.stride(2); params.dq_batch_stride = dq.stride(0);
     params.dk_row_stride = dk.stride(1); params.dk_head_stride = dk.stride(2); params.dk_batch_stride = dk.stride(0);
@@ -436,11 +445,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
                 "delta_matching bwd: qt8 must be (b, h, d, s_q)");
     TORCH_CHECK(dot8.size(0) == batch_size && dot8.size(1) == num_heads && dot8.size(2) == head_size && dot8.size(3) == seqlen_q,
                 "delta_matching bwd: dot8 must be (b, h, d, s_q)");
-    params.qt_ptr = qt8.data_ptr(); params.kt_ptr = kt8.data_ptr(); params.dot_ptr = dot8.data_ptr();
+    params.qt_ptr = qt8.data_ptr(); params.kt_ptr = kt8.defined() ? kt8.data_ptr() : k8.data_ptr(); params.dot_ptr = dot8.data_ptr();
     // ## CP ring: the twin strides (contiguous tensors give exactly the former hard-coded values).  A size-1 batch / head
     // mode is never stepped; its stride is set to the contiguous value of the mode inside it (as a contiguous tensor's).
     params.qt_d_stride = qt8.stride(2); params.qt_head_stride = dm_twin_stride(qt8, 1); params.qt_batch_stride = dm_twin_stride(qt8, 0);
-    params.kt_d_stride = kt8.stride(2); params.kt_head_stride = dm_twin_stride(kt8, 1); params.kt_batch_stride = dm_twin_stride(kt8, 0);
+    if (kt8.defined()) {
+        params.kt_d_stride = kt8.stride(2); params.kt_head_stride = dm_twin_stride(kt8, 1); params.kt_batch_stride = dm_twin_stride(kt8, 0);
+    } else {
+        // A descriptor-only placeholder in the certified GT build. No P1 loads Kt.
+        params.kt_d_stride = seqlen_k;
+        params.kt_head_stride = int64_t(head_size) * seqlen_k;
+        params.kt_batch_stride = int64_t(num_heads_k) * params.kt_head_stride;
+    }
     params.dot_d_stride = dot8.stride(2); params.dot_head_stride = dm_twin_stride(dot8, 1); params.dot_batch_stride = dm_twin_stride(dot8, 0);
     // head_dim 256 pass 2 reads Kt over one collapsed (b, h_k) mode.
     TORCH_CHECK(head_size != 256 || batch_size == 1 || params.kt_batch_stride == int64_t(num_heads_k) * params.kt_head_stride,
@@ -456,6 +472,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     params.nblk_k = k8s.size(2);
     params.ds8_ptr = ds8.data_ptr();
     params.psi_ptr = psi.data_ptr<float>();
+    params.kv_psi_only = psi_out != nullptr;
 #ifndef FA3FP11_HD128_P1X
 #define FA3FP11_HD128_P1X 0
 #endif
@@ -558,6 +575,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t(
                         nullptr, nullptr, nullptr);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_kv_psi(
+    at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8,
+    at::Tensor lse, at::Tensor delta, at::Tensor qt8, at::Tensor dot8,
+    at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s,
+    double softmax_scale, bool is_causal
+) {
+    at::Tensor psi;
+    auto gradients = bwd_fp8_core(dout8, q8, k8, v8, lse, delta, at::Tensor(), qt8, dot8,
+                                  q8s, k8s, v8s, do8s, softmax_scale, is_causal,
+                                  nullptr, nullptr, nullptr, {}, {}, {}, 0, {}, {}, {}, {}, &psi);
+    return {std::get<1>(gradients), std::get<2>(gradients), psi};
+}
+
 // ## WS: bwd_fp8_t into caller-owned buffers: ws (uint8, >= bwd_ws_bytes(b, h, s_q, s_k, d) bytes, 256-B aligned) holds the
 // pass-1 -> pass-2 dS' tiles + psi; dq / dk / dv (bf16 (b, s, h, d) contiguous) receive the grads.  Bitwise bwd_fp8_t.
 void bwd_fp8_tw(
@@ -633,11 +663,19 @@ at::Tensor delta_fp8_core(
     at::Tensor v8s,     // (b, h, s_k/32) fp32
     at::Tensor do8s,    // (b, h, s_q/64) fp32
     bool is_causal,
-    unsigned int* dbg_cks_ptr
+    unsigned int* dbg_cks_ptr,
+    at::Tensor* mass_out = nullptr,
+    int64_t scratch_bytes = 0
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
-    dm_check_inputs("delta", q8, {dout8, k8, v8, lse, kt8, q8s, k8s, v8s, do8s});
-    dm_check_codes("delta", {dout8, q8, k8, v8, kt8});
+    dm_check_inputs("delta", q8, {dout8, k8, v8, lse, q8s, k8s, v8s, do8s});
+    dm_check_codes("delta", {dout8, q8, k8, v8});
+    if (kt8.defined()) {
+        dm_check_inputs("delta", q8, {kt8});
+        dm_check_codes("delta", {kt8});
+    } else {
+        TORCH_CHECK(mass_out != nullptr, "delta_matching delta: kt8 is required by the legacy API");
+    }
     dm_check_scales("delta", {q8s, k8s, v8s, do8s});
     auto const sizes = q8.sizes();
     int const batch_size = sizes[0], seqlen_q = sizes[1], num_heads = sizes[2], head_size = sizes[3];
@@ -655,7 +693,7 @@ at::Tensor delta_fp8_core(
     TORCH_CHECK(int64_t(batch_size) * num_heads <= 65535, "delta_matching delta: batch * heads must be at most 65535");
     TORCH_CHECK(v8.size(2) == num_heads_k && num_heads % num_heads_k == 0,
                 "delta_matching delta: k8/v8 heads must divide q8 heads (native GQA)");
-    TORCH_CHECK(kt8.size(0) == batch_size && kt8.size(1) == num_heads_k && kt8.size(2) == head_size && kt8.size(3) == seqlen_k,
+    TORCH_CHECK(!kt8.defined() || (kt8.size(0) == batch_size && kt8.size(1) == num_heads_k && kt8.size(2) == head_size && kt8.size(3) == seqlen_k),
                 "delta_matching delta: kt8 must be (b, h_k, d, s_k)");
     TORCH_CHECK(k8s.size(1) == num_heads_k && v8s.size(1) == num_heads_k && q8s.size(1) == num_heads && do8s.size(1) == num_heads,
                 "delta_matching delta: scale head counts (q/do: h, k/v: h_k)");
@@ -670,7 +708,7 @@ at::Tensor delta_fp8_core(
     }
     for (auto const& t : {dout8, q8, k8, v8}) { TORCH_CHECK(t.stride(-1) == 1); }
     for (auto const& t : {q8s, k8s, v8s, do8s, lse}) { TORCH_CHECK(t.is_contiguous()); }
-    TORCH_CHECK(kt8.stride(3) == 1, "delta_matching delta: kt8 needs s unit-stride");   // ## CP ring: no shipped pass 0 reads kt8
+    TORCH_CHECK(!kt8.defined() || kt8.stride(3) == 1, "delta_matching delta: kt8 needs s unit-stride");
     auto opts = q8.options();
     int const seqlen_q_rounded = seqlen_q;    // 64-multiple asserted
     int const head_size_rounded = head_size;
@@ -685,8 +723,19 @@ at::Tensor delta_fp8_core(
     // barrier (fp11_delta.h header).
     // Only the head_dim-256 pass 0 writes these partials; the head_dim-128 pass 0 folds in registers (it reads and
     // writes nothing but the delta), so it gets a one-element placeholder instead of B*H*N^2/8 bytes.
-    at::Tensor part = head_size == 256 ? torch::empty({int64_t(batch_size) * num_heads, nbn, 2, seqlen_q}, opts.dtype(at::kFloat))
+    int part_rows = seqlen_q;
+    if (head_size == 256 && mass_out != nullptr && scratch_bytes > 0) {
+        int64_t const bytes_per_row = int64_t(batch_size) * num_heads * nbn * 2 * sizeof(float) * 2;
+        int64_t const fits = scratch_bytes / bytes_per_row / 64 * 64;
+        part_rows = int(std::min(int64_t(seqlen_q), std::max(int64_t(64), fits)));
+    }
+    at::Tensor part = head_size == 256 ? torch::empty({int64_t(batch_size) * num_heads, nbn, 2, part_rows}, opts.dtype(at::kFloat))
                                        : torch::empty({1}, opts.dtype(at::kFloat));
+    at::Tensor mass_part;
+    if (mass_out != nullptr) {
+        *mass_out = torch::empty_like(dlt);
+        if (head_size == 256) { mass_part = torch::empty_like(part); }
+    }
     // Same lse*log2e prep as bwd_fp8 (identical realized fp32 values, so the
     // pass-0 exp2 consumes the very bytes pass 1 will).
     at::Tensor lse_log2 = lse;   // ## FP11-M17 LSEK: in-register multiply in pass 0 (bitwise)
@@ -726,10 +775,9 @@ at::Tensor delta_fp8_core(
     params.tile_count_semaphore = tile_count_sem.data_ptr<int>();
     params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     params.arch = 90;
-    // Dead twin slots exactly as bwd_fp8 (qt/dot never dereferenced); the K
-    // twin IS loaded (one-shot 16 KB per CTA, unconsumed) to keep load()'s
-    // instruction stream and barrier byte counts pass-1-identical.
-    params.qt_ptr = kt8.data_ptr(); params.kt_ptr = kt8.data_ptr(); params.dot_ptr = kt8.data_ptr();
+    // The shipped V4 and V6 prepasses receive no twin descriptors.
+    void const* unused_twin = kt8.defined() ? kt8.data_ptr() : k8.data_ptr();
+    params.qt_ptr = unused_twin; params.kt_ptr = unused_twin; params.dot_ptr = unused_twin;
     params.q8s_ptr = q8s.data_ptr<float>(); params.k8s_ptr = k8s.data_ptr<float>();
     params.v8s_ptr = v8s.data_ptr<float>(); params.do8s_ptr = do8s.data_ptr<float>();
     params.nblk_q = q8s.size(2);
@@ -740,6 +788,9 @@ at::Tensor delta_fp8_core(
     params.psi_ptr = part.data_ptr<float>();
     params.dlt_part_ptr = part.data_ptr<float>();
     params.dlt_ptr = dlt.data_ptr<float>();
+    params.dlt_mass_part_ptr = mass_part.defined() ? mass_part.data_ptr<float>() : nullptr;
+    params.dlt_mass_ptr = mass_out != nullptr ? mass_out->data_ptr<float>() : nullptr;
+    params.dlt_query_rows = part_rows;
     params.dbg_cks_ptr = dbg_cks_ptr;
 
     auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -747,8 +798,11 @@ at::Tensor delta_fp8_core(
         if (is_causal) { run_flash_delta_fp11_d128<true>(params, stream); }   // ## Delta-Matching-128
         else { run_flash_delta_fp11_d128<false>(params, stream); }
     } else {
-        if (is_causal) { run_flash_delta_fp11_d256<true>(params, stream); }
-        else { run_flash_delta_fp11_d256<false>(params, stream); }
+        for (int begin = 0; begin < seqlen_q; begin += part_rows) {
+            params.dlt_query_begin = begin;
+            if (is_causal) { run_flash_delta_fp11_d256<true>(params, stream); }
+            else { run_flash_delta_fp11_d256<false>(params, stream); }
+        }
     }
     return dlt;
 }
@@ -761,6 +815,16 @@ at::Tensor delta_fp8(
 ) {
     return delta_fp8_core(dout8, q8, k8, v8, lse, kt8, q8s, k8s, v8s, do8s,
                           is_causal, nullptr);
+}
+
+std::tuple<at::Tensor, at::Tensor> delta_fp8_parts(
+    at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8, at::Tensor lse,
+    at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s, bool is_causal, int64_t scratch_bytes
+) {
+    at::Tensor mass;
+    auto numerator = delta_fp8_core(dout8, q8, k8, v8, lse, at::Tensor(), q8s, k8s, v8s, do8s,
+                                    is_causal, nullptr, &mass, scratch_bytes);
+    return {numerator, mass};
 }
 
 #ifdef FA3FP11_DBG
@@ -844,9 +908,14 @@ TORCH_LIBRARY(delta_matching, m) {
     m.def("delta_fp8(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse,"
           " Tensor kt8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " bool is_causal) -> Tensor");
+    m.def("delta_fp8_parts(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse,"
+          " Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s, bool is_causal, int scratch_bytes=0) -> (Tensor, Tensor)");
     // ## FP11-M17 GT
     m.def("bwd_fp8_t(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
+          " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
+    m.def("bwd_fp8_kv_psi(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
+          " Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
     m.def("bwd_fp8_tw(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
@@ -888,7 +957,9 @@ TORCH_LIBRARY_IMPL(delta_matching, CUDA, m) {
     m.impl("fwd_fp8", &fwd_fp8);
     m.impl("bwd_fp8", &bwd_fp8);
     m.impl("delta_fp8", &delta_fp8);
+    m.impl("delta_fp8_parts", &delta_fp8_parts);
     m.impl("bwd_fp8_t", &bwd_fp8_t);
+    m.impl("bwd_fp8_kv_psi", &bwd_fp8_kv_psi);
     m.impl("bwd_fp8_tw", &bwd_fp8_tw);   // ## WS
     m.impl("bwd_fp8_g", &bwd_fp8_g);
     m.impl("bwd_fp8_bf16dp", &bwd_fp8_bf16dp);
