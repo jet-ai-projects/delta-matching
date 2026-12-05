@@ -286,6 +286,7 @@ class DMForwardSm100:
     P is MXFP8: e4m3 codes per (row, 32-key block) in [128,256) at the block max, UE8M0 SFA = 2^(kb-7-m),
     SFB = V block scale; PV runs as tcgen05.mma kind::mxf8f6f4.block_scale with P and both SFs in TMEM."""
 
+    dm_return_max_logit = False
 
     def __init__(
         self,
@@ -609,6 +610,8 @@ class DMForwardSm100:
                          and not self.is_local and not self.is_split_kv and not self.pack_gqa
                          and self.dm_opts.get("pipe", "0") != "1" and self.dm_opts.get("exp", "f32") == "f32"
                          and self.dm_opts.get("kvpack", "1") == "1" and config.ex2_emu_freq == 0)
+        if self.dm_return_max_logit and (not self.dm_slice or not has_aux_tensors):
+            raise ValueError("return_max_logit requires the dense D128 sliced Q2 path")
         if self.dm_slice:
             self.softmax0_warp_ids = tuple(range(16))
             self.softmax1_warp_ids = ()
@@ -1808,10 +1811,13 @@ class DMForwardSm100:
             tmem_alloc_barrier.arrive_and_wait_unaligned()
             tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
             if const_expr(self.dm_slice):
+                max_logit = None
+                if const_expr(self.dm_return_max_logit):
+                    max_logit = assume_tensor_aligned(aux_data.tensors[0])
                 self.slice_correction_loop(
                     thr_mma_qk, thr_mma_pv, tStS, tOtO, mO, mLSE, sO, pipeline_s_p_o, pipeline_o_acc, pipeline_o_epi,
                     pipeline_load_epi, descale_tensors, gmem_tiled_copy_O, block_info, num_splits, SeqlenInfoCls,
-                    tile_scheduler=tile_scheduler,
+                    tile_scheduler=tile_scheduler, max_logit=max_logit,
                 )
                 tmem_alloc_barrier.arrive_unaligned()
             else:
@@ -3375,6 +3381,7 @@ class DMForwardSm100:
         num_splits: Int32,
         SeqlenInfoCls: Callable,
         tile_scheduler=None,
+        max_logit: Optional[cute.Tensor] = None,
     ):
         tidx = cute.arch.thread_idx()[0] % (cute.arch.WARP_SIZE * len(self.correction_warp_ids))
         mma_tile_coord_v = thr_mma_qk.thr_idx
@@ -3386,7 +3393,7 @@ class DMForwardSm100:
         ).get_slice(tidx)
         tSt_sf = thr_sf.partition_D(tSF)
         rSF = cute.make_rmem_tensor(thr_sf.partition_S(cute.make_identity_tensor((self.m_block_size, 8))).shape, Float32)
-        rst = cute.make_rmem_tensor((5,), Float32)    # m0, m1, l0, l1, acc (scratch)
+        rst = cute.make_rmem_tensor((7 if self.dm_return_max_logit else 5,), Float32)
         cnt = cute.make_rmem_tensor((2,), Int32)      # [0] steps done per stage (kb / bs barrier parity), [1] V scale word
         cnt[0] = Int32(0)
         o_corr_consumer_phase = Int32(0)
@@ -3406,6 +3413,8 @@ class DMForwardSm100:
             gO = layout_utils.select(cute.flat_divide(gO, (self.mma_tiler_pv[0],)), mode=[0, 2, 1])
             gO = cute.flat_divide(gO, (self.mma_tiler_pv[0] // self.cta_group_size,))[None, mma_tile_coord_v, None, None]
             stats = [(0.0, -Float32.inf if const_expr(mLSE is not None) else None, True)] * self.q_stage
+            if const_expr(self.dm_return_max_logit):
+                rst[5], rst[6] = -Float32.inf, -Float32.inf
             total_block_count = n_block_max - n_block_min
             has_work = self.process_work_tile(block_info, seqlen, n_block_min, n_block_max)
             if has_work:
@@ -3427,6 +3436,9 @@ class DMForwardSm100:
                             dm_xmax = utils.fmax(utils.fmax(x[0], x[1], x[2]), x[3])
                         else:
                             dm_xmax = cute.arch.fmax(cute.arch.fmax(x[0], x[1]), cute.arch.fmax(x[2], x[3]))
+                        if const_expr(self.dm_return_max_logit):
+                            # Save the masked score maximum before rounding the PV scale.
+                            rst[5 + s] = cute.arch.fmax(rst[5 + s], dm_xmax)
                         dm_mcand = ceil_f32(dm_xmax)
                         m_old = rst[s]
                         row_max = m_old
@@ -3539,6 +3551,8 @@ class DMForwardSm100:
                     gLSE = cute.local_tile(mLSE_cur, (self.m_block_size,), (q_block,))
                     if tidx < seqlen.seqlen_q - q_block * self.m_block_size:
                         gLSE[tidx] = lse
+                        if const_expr(self.dm_return_max_logit):
+                            max_logit[batch_idx, head_idx, q_block * self.m_block_size + tidx] = rst[5 + stage] * LN2
             if const_expr(pipeline_load_epi is not None and self.use_correction_warps_for_epi):
                 pipeline_load_epi.producer_acquire(load_epi_producer_state)
                 with cute.arch.elect_one():

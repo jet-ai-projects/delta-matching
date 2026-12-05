@@ -127,3 +127,58 @@ def test_matched_and_stale_share_forward():
     q, k, v, do = inputs(1, 1024, 4, 4, seed=3)
     m, s = run(q, k, v, do, True, "matched"), run(q, k, v, do, True, "stale")
     assert torch.equal(m["O"], s["O"]) and torch.equal(m["dV"], s["dV"])
+
+
+@pytest.mark.parametrize("B,Nq,Nk,H,Hk,causal", [(2, 384, 640, 4, 2, False), (1, 384, 256, 4, 2, True)])
+def test_forward_max_logit(B, Nq, Nk, H, Hk, causal, monkeypatch):
+    from delta_matching.sm100.fwd import dm_fwd
+
+    monkeypatch.delenv("DM_FWD_OPTS", raising=False)
+    rng = torch.Generator(device="cuda").manual_seed(7)
+
+    def encoded(rows, heads):
+        codes = torch.randn(B, rows, heads, D, device="cuda", generator=rng).to(torch.float8_e4m3fn)
+        scales = torch.exp2(torch.randint(
+            -5, -1, (B, heads, rows // 32), device="cuda", generator=rng,
+        ).float())
+        return codes, scales
+
+    q, qs = encoded(Nq, H)
+    k, ks = encoded(Nk, Hk)
+    v, vs = encoded(Nk, Hk)
+    args = (q, qs, k, ks, v, vs, causal)
+    o, lse = dm_fwd(*args)
+    result, result_lse, maximum = dm_fwd(*args, return_max_logit=True)
+    assert torch.equal(o.view(torch.int16), result.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), result_lse.view(torch.int32))
+    assert maximum.shape == (B, H, Nq)
+    assert maximum.dtype == torch.float32 and maximum.device == q.device
+
+    q_scaled = q.float().transpose(1, 2) * qs.repeat_interleave(32, dim=-1).unsqueeze(-1)
+    k_scaled = k.float().transpose(1, 2) * ks.repeat_interleave(32, dim=-1).unsqueeze(-1)
+    scores = q_scaled @ k_scaled.repeat_interleave(H // Hk, dim=1).transpose(-1, -2)
+    if causal:
+        row = torch.arange(Nq, device=q.device) + Nk - Nq
+        scores.masked_fill_(torch.arange(Nk, device=q.device) > row[:, None], -torch.inf)
+    torch.testing.assert_close(maximum, scores.amax(dim=-1), rtol=5e-6, atol=2e-5)
+
+    # Reuse the same inputs across both compile-cache variants.
+    _, _, repeated = dm_fwd(*args, return_max_logit=True)
+    assert torch.equal(maximum.view(torch.int32), repeated.view(torch.int32))
+    repeated_o, repeated_lse = dm_fwd(*args)
+    assert torch.equal(o.view(torch.int16), repeated_o.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), repeated_lse.view(torch.int32))
+
+
+@pytest.mark.parametrize("opts,override,error", [
+    ("slice=0", None, "dense D128 sliced Q2"),
+    ("", {"use_swapab": True}, "SwapAB"),
+])
+def test_forward_max_logit_rejects_unsupported_path(opts, override, error, monkeypatch):
+    from delta_matching.sm100.fwd import dm_fwd
+
+    monkeypatch.setenv("DM_FWD_OPTS", opts)
+    codes = torch.zeros(1, 256, 2, D, device="cuda", dtype=torch.float8_e4m3fn)
+    scales = torch.ones(1, 2, 8, device="cuda")
+    with pytest.raises(ValueError, match=error):
+        dm_fwd(codes, scales, codes, scales, codes, scales, False, override, return_max_logit=True)
