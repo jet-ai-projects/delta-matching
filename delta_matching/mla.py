@@ -30,25 +30,7 @@ def sparse_mla(q, latent, indices, *, softmax_scale=GLM53_FLASH_SCALE, causal=Tr
     Select accumulation="fp32" to reduce rounding in the latent sum.
     Latent-gradient atomics in both modes are nondeterministic.
     """
-    if q.ndim != 4 or q.shape[0] != 1 or q.shape[2:] != (GLM53_FLASH_HEADS, GLM53_FLASH_LATENT_DIM):
-        raise ValueError("expected q [1,Q,64,512]")
-    if latent.ndim != 3 or latent.shape[0] != 1 or latent.size(2) != GLM53_FLASH_LATENT_DIM:
-        raise ValueError("expected shared latent [1,K,512]")
-    if indices.ndim != 3 or indices.shape[:2] != q.shape[:2]:
-        raise ValueError("expected sparse indices [1,Q,T]")
-    if not q.size(1) or not latent.size(1) or not indices.size(-1):
-        raise ValueError("queries, keys, and sparse selection must be nonempty")
-    if q.dtype != torch.bfloat16 or latent.dtype != torch.bfloat16 or indices.dtype != torch.int32:
-        raise TypeError("expected BF16 q and latent and int32 indices")
-    if q.device != latent.device or q.device != indices.device or not q.is_cuda:
-        raise ValueError("q, latent, and indices must be on the same CUDA device")
-    if torch.cuda.get_device_capability(q.device) != (10, 0):
-        raise ValueError("sparse MLA requires an SM100 CUDA device")
-    if not isinstance(query_chunk, int) or query_chunk < 1 or not math.isfinite(softmax_scale) or softmax_scale <= 0:
-        raise ValueError("query_chunk and softmax_scale must be positive")
-    if accumulation not in ("fp16", "fp32"):
-        raise ValueError('accumulation must be "fp16" or "fp32"')
-
+    _validate_sm100(q, latent, indices, softmax_scale, query_chunk, accumulation)
     from ._mla_sm100 import SparseMLA
 
     selected = indices.contiguous()
@@ -56,6 +38,45 @@ def sparse_mla(q, latent, indices, *, softmax_scale=GLM53_FLASH_SCALE, causal=Tr
     if padding:
         selected = torch.nn.functional.pad(selected, (0, padding), value=-1)
     return SparseMLA.apply(q, latent, selected, float(softmax_scale), bool(causal), query_chunk, accumulation == "fp16")
+
+
+def sparse_mla_cp(q, latent, selected_global, *, group, softmax_scale=GLM53_FLASH_SCALE,
+                  query_chunk=4096, accumulation="fp16"):
+    """Run causal sparse MLA across a caller-owned NCCL process group.
+
+    Each rank owns equal front and back zigzag chunks in group rank order
+    [rank, 2 * group_size - 1 - rank]. The local query and latent lengths
+    agree. Selected IDs refer to the global logical sequence. All ranks call
+    forward and backward in the same order with the same kernel options.
+    Returns the local BF16 output. Backward reduces the shared-latent
+    gradient in FP32 before returning the owner's BF16 shard.
+    """
+    _validate_sm100(q, latent, selected_global, softmax_scale, query_chunk, accumulation)
+    from ._mla_cp import sparse_mla_cp as _sparse_mla_cp
+
+    return _sparse_mla_cp(q, latent, selected_global, group=group, softmax_scale=float(softmax_scale),
+                          query_chunk=query_chunk, accumulation=accumulation)
+
+
+def _validate_sm100(q, latent, indices, softmax_scale, query_chunk, accumulation):
+    if q.ndim != 4 or q.shape[0] != 1 or q.shape[2:] != (GLM53_FLASH_HEADS, GLM53_FLASH_LATENT_DIM):
+        raise ValueError("expected q [1,Q,64,512]")
+    if latent.ndim != 3 or latent.shape[0] != 1 or latent.size(2) != GLM53_FLASH_LATENT_DIM:
+        raise ValueError("expected shared latent [1,K,512]")
+    if indices.ndim != 3 or indices.shape[:2] != q.shape[:2]:
+        raise ValueError("expected sparse indices [1,Q,T]")
+    if not q.size(1) or not latent.size(1) or not 0 < indices.size(-1) <= 2176:
+        raise ValueError("queries and keys must be nonempty and each query needs 1 to 2176 slots")
+    if q.dtype != torch.bfloat16 or latent.dtype != torch.bfloat16 or indices.dtype != torch.int32:
+        raise TypeError("expected BF16 q and latent and int32 indices")
+    if q.device != latent.device or q.device != indices.device or not q.is_cuda:
+        raise ValueError("q, latent, and indices must be on the same CUDA device")
+    if torch.cuda.get_device_capability(q.device) != (10, 0):
+        raise ValueError("sparse MLA requires an SM100 CUDA device")
+    if type(query_chunk) is not int or query_chunk < 1 or not math.isfinite(softmax_scale) or softmax_scale <= 0:
+        raise ValueError("query_chunk and softmax_scale must be positive")
+    if accumulation not in ("fp16", "fp32"):
+        raise ValueError('accumulation must be "fp16" or "fp32"')
 
 
 def _selected_latents(latent, indices, start, stop, query_length, causal):

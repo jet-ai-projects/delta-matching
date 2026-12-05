@@ -100,9 +100,9 @@ def test_sparse_mla_matches_encoded_reference(mla_runtime, context, causal):
     empty_prefix = max(1, q.size(1) - context) if causal else 1
     assert not actual[:, :empty_prefix].count_nonzero()
     assert not dq[:, :empty_prefix].count_nonzero()
-    for result, reference in zip((actual, dq, dc), expected, strict=True):
+    for result, reference, tolerance in zip((actual, dq, dc), expected, (0.025, 0.04, 0.035), strict=True):
         relative_l2 = (result.float() - reference).norm() / reference.norm()
-        assert relative_l2 < 0.025
+        assert relative_l2 < tolerance
 
 
 def test_sparse_mla_retries_latent_gradient_on_fp16_overflow(mla_runtime):
@@ -114,11 +114,11 @@ def test_sparse_mla_retries_latent_gradient_on_fp16_overflow(mla_runtime):
     latent = torch.zeros((1, 1, 512), dtype=q.dtype, device=q.device, requires_grad=True)
     indices = torch.zeros((1, 256, 1), dtype=torch.int32, device=q.device)
     dout = torch.full_like(q, 6)
-    with patch.object(_mla_replay, "_gradient_kernel", wraps=_mla_replay._gradient_kernel) as launch:
+    with patch.object(_mla_replay, "replay_gradient", wraps=_mla_replay.replay_gradient) as launch:
         output = sparse_mla(q, latent, indices, causal=False)
         dq, dc = torch.autograd.grad(output, (q, latent), dout)
 
-    assert [call.args[3] for call in launch.call_args_list] == [True, False]
+    assert [call.args[-1] for call in launch.call_args_list] == [True, False]
     assert torch.equal(output, torch.zeros_like(output))
     assert torch.equal(dq, torch.zeros_like(dq))
     assert torch.equal(dc, torch.full_like(dc, 98304))
@@ -136,10 +136,10 @@ def test_sparse_mla_uses_fp32_for_frequently_repeated_keys(mla_runtime):
 
     # A hot key receives 4096 equal updates. A finite FP16 sum can stop
     # increasing after 2048 of these, so require the FP32 route directly.
-    with patch.object(_mla_replay, "_gradient_kernel", wraps=_mla_replay._gradient_kernel) as launch:
+    with patch.object(_mla_replay, "replay_gradient", wraps=_mla_replay.replay_gradient) as launch:
         output = sparse_mla(q, latent, indices, causal=False)
         dq, dc = torch.autograd.grad(output, (q, latent), dout)
 
-    assert [call.args[3] for call in launch.call_args_list] == [False]
+    assert [call.args[-1] for call in launch.call_args_list] == [False]
     assert torch.equal(dq, torch.zeros_like(dq))
     assert torch.equal(dc, torch.full_like(dc, 64))

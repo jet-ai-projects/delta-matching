@@ -8,7 +8,11 @@ This repository is licensed under the Apache License 2.0 (`LICENSE`). Several fi
 Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao."): the adapted portions stay under flash-attention's BSD
 3-Clause terms below, and our changes to those files are under the Apache License 2.0. The kernels also compile against
 flash-attention's headers (the `third_party/flash-attention` submodule). The contributors are listed in its AUTHORS
-file. License:
+file. The sparse MLA patches under `delta_matching/` adapt FlashAttention-4
+CuTe kernels from commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3` and use
+the same BSD 3-Clause terms. Their upstream sources retain the Colfax
+International copyright notices, and the FlashAttention-4 distribution
+includes the contributor list. License:
 
 ```
 BSD 3-Clause License

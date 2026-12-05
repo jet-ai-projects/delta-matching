@@ -1,0 +1,36 @@
+--- flash_bwd_mla_dq_dqv_sm100_h64.py
++++ flash_bwd_mla_dq_dqv_sm100_h64.py
+@@ -139,4 +139,6 @@
+         mCuSeqlensQ: Optional[cute.Tensor] = None,
+         mCuSeqlensK: Optional[cute.Tensor] = None,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+@@ -470,4 +472,6 @@
+             self.tile_sched_params,
+             seqlen_k,
++            mDsScale,
++            mLatentScale,
+         ).launch(
+             grid=grid,
+@@ -510,4 +514,6 @@
+         tile_sched_params: utils.ClcDynamicPersistentTileSchedulerParams,
+         seqlen_k_static: Int32,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
+     ):
+         """
+@@ -1128,4 +1134,5 @@
+                             pipeline_epi.producer_commit()
+ 
++                scale = mDsScale[0, token] * mLatentScale[0, 0]
+                 # ---- dQv: two N tiles x subtiles through the 2-stage smem ring ----
+                 for n_tile in cutlass.range_constexpr(self.num_hdimv_ntiles):
+@@ -1136,5 +1143,5 @@
+                         # convert to output dtype
+                         tRS_rdQv.store(
+-                            tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
++                            (tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load() * scale).to(self.dq_dtype)
+                         )
+                         epi_buffer = epi_subtile_counter % self.num_stages_epi
