@@ -113,8 +113,9 @@ Both modes use nondeterministic atomics for the latent gradient.
 `delta_matching.mla.sparse_mla_cp` accepts a caller-owned NCCL process
 group. In a group of size `P`, group rank `r` owns zigzag sequence blocks
 `r` and `2 * P - 1 - r`, in that order. Each rank supplies equally sized
-query and shared-latent shards plus selected token IDs in global sequence
-order. For `P > 1`, the local token count is even and identical across ranks.
+query and shared-latent shards. Selector rows follow the local zigzag query
+order and their values are global token IDs. For `P > 1`, the local token
+count is even and identical across ranks.
 All ranks call forward and backward in the same order with the same options.
 In training, every rank runs backward through this operator with at least
 one local operand requiring a gradient. The operator exchanges FP8 latent

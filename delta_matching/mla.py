@@ -33,10 +33,7 @@ def sparse_mla(q, latent, indices, *, softmax_scale=GLM53_FLASH_SCALE, causal=Tr
     _validate_sm100(q, latent, indices, softmax_scale, query_chunk, accumulation)
     from ._mla_sm100 import SparseMLA
 
-    selected = indices.contiguous()
-    padding = -selected.size(-1) % 128
-    if padding:
-        selected = torch.nn.functional.pad(selected, (0, padding), value=-1)
+    selected = _prepare_indices(indices)
     return SparseMLA.apply(q, latent, selected, float(softmax_scale), bool(causal), query_chunk, accumulation == "fp16")
 
 
@@ -58,6 +55,15 @@ def sparse_mla_cp(q, latent, selected_global, *, group, softmax_scale=GLM53_FLAS
 
     return _sparse_mla_cp(q, latent, selected_global, group=group, softmax_scale=float(softmax_scale),
                           query_chunk=query_chunk, accumulation=accumulation)
+
+
+def _prepare_indices(indices):
+    padding = -indices.size(-1) % 128
+    if padding:
+        return torch.nn.functional.pad(indices, (0, padding), value=-1)
+    selected = indices.contiguous()
+    # A contiguous storage-offset view can still violate CuTe's alignment.
+    return selected.clone() if selected.data_ptr() % 16 else selected
 
 
 def _validate_sm100(q, latent, indices, softmax_scale, query_chunk, accumulation):

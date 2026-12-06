@@ -43,6 +43,7 @@ def _forward(q8, c8, indices, qs, cs, scale, causal):
 
 
 def _backward(q8, c8, qs, cs, dout, indices, lse, scale, causal, chunk, packed, *, grad_scale=None, max_grad=None):
+    """Return the query gradient and the latent gradient with its separate gain."""
     dout = dout.contiguous()
     if grad_scale is None:
         grad_scale, max_grad = _e4m3_scale(dout, power_of_two=True)
@@ -52,11 +53,10 @@ def _backward(q8, c8, qs, cs, dout, indices, lse, scale, causal, chunk, packed, 
     gain = grad_scale / replay_scale
     dq, dc = replay(q8, c8, qs, cs, dout, grad_scale, replay_scale, indices, lse.contiguous(),
                     scale, causal, chunk, packed)
-    multiplier = gain.item()
-    if multiplier != 1:
-        dq.mul_(multiplier)
-        dc.mul_(multiplier)
-    return dq, dc
+    gain = gain.item()
+    if gain != 1:
+        dq.mul_(gain)
+    return dq, dc, gain
 
 
 class SparseMLA(torch.autograd.Function):
@@ -76,5 +76,7 @@ class SparseMLA(torch.autograd.Function):
         q8, c8, qs, cs, selected, lse = ctx.saved_tensors
         scale, causal, chunk, packed = ctx.options
         with torch.cuda.device(q8.device):
-            dq, dc = _backward(q8, c8, qs, cs, dout, selected, lse, scale, causal, chunk, packed)
+            dq, dc, gain = _backward(q8, c8, qs, cs, dout, selected, lse, scale, causal, chunk, packed)
+            if gain != 1:
+                dc.mul_(gain)
             return dq, dc.to(torch.bfloat16), None, None, None, None, None

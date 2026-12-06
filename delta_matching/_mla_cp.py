@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from ._mla_sm100 import _backward, _forward
+from .mla import _prepare_indices
 from .mla_quant import _e4m3_scale, _pack_e4m3, _scale_from_max
 
 
@@ -27,11 +28,10 @@ def _remap_ids_kernel(source, output, local, width: tl.constexpr, padded: tl.con
 
 
 def _remap_ids(selected, rank, size):
-    local, width = selected.shape[1:]
-    padding = -width % 128
     if size == 1:
-        return torch.nn.functional.pad(selected, (0, padding), value=-1) if padding else selected
-    padded = width + padding
+        return _prepare_indices(selected)
+    local, width = selected.shape[1:]
+    padded = triton.cdiv(width, 128) * 128
     result = selected.new_empty((1, local, padded))
     _remap_ids_kernel[(triton.cdiv(local * padded, 1024),)](selected, result, local, width, padded, rank, size, 1024)
     return result
@@ -79,13 +79,16 @@ class _SparseMLACP(torch.autograd.Function):
             grad_scale = max_grad = None
             if size > 1:
                 (grad_scale,), (max_grad,) = _global_scales((dout,), group, size)
-            dq, dc = _backward(q8, c8, qs, cs, dout, indices, lse, scale, size == 1, chunk, packed,
-                               grad_scale=grad_scale, max_grad=max_grad)
+            dq, dc, gain = _backward(q8, c8, qs, cs, dout, indices, lse, scale, size == 1, chunk, packed,
+                                     grad_scale=grad_scale, max_grad=max_grad)
             if size > 1:
                 # Every rank contributes, even when it only requests its query gradient.
+                # Keep the reduced values in replay scale so rank-local overflow cannot erase cancellation.
                 local = dc.new_empty((dc.size(1) // size, dc.size(2)))
                 dist.reduce_scatter_tensor(local, dc[0].contiguous(), op=dist.ReduceOp.SUM, group=group)
                 dc = local.unsqueeze(0)
+            if gain != 1:
+                dc.mul_(gain)
             dlatent = dc.to(torch.bfloat16)
         return dq, dlatent, None, None, None, None, None, None, None
 

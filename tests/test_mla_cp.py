@@ -65,7 +65,7 @@ def _fixture():
     return q, latent, dout, selected
 
 
-def _worker(world_rank, rendezvous):
+def _worker(world_rank, rendezvous, accumulation):
     from delta_matching.mla import sparse_mla_cp
 
     device = torch.device("cuda", world_rank)
@@ -89,7 +89,7 @@ def _worker(world_rank, rendezvous):
         q, latent, dout, selected = (tensor.index_select(1, positions).to(device) for tensor in inputs)
         q.requires_grad_()
         latent.requires_grad_()
-        options = dict(softmax_scale=0.05, query_chunk=_QUERY_CHUNK, accumulation="fp32")
+        options = dict(softmax_scale=0.05, query_chunk=_QUERY_CHUNK, accumulation=accumulation)
         with pytest.raises(ValueError, match="even"):
             sparse_mla_cp(q[:, :-1], latent[:, :-1], selected[:, :-1], group=group, **options)
         out = sparse_mla_cp(q, latent, selected, group=group, **options)
@@ -102,6 +102,17 @@ def _worker(world_rank, rendezvous):
             dist.all_gather_into_tensor(gathered, local.detach()[0].contiguous(), group=group)
             if rank == 0:
                 actual.append(gathered.index_select(0, order).unsqueeze(0))
+
+        # Finite upstream values produce opposite rank-local gradients
+        # beyond the FP32 range. The owner's final gradient is zero.
+        q = torch.zeros((1, 2, 64, 512), dtype=torch.bfloat16, device=device)
+        latent = q.new_zeros((1, 2, 512), requires_grad=True)
+        selected = torch.zeros((1, 2, 1), dtype=torch.int32, device=device)
+        dout = torch.zeros_like(q)
+        dout[:, :, :8, 0] = 2.0**125 if rank == 0 else -(2.0**125)
+        out = sparse_mla_cp(q, latent, selected, group=group, **options)
+        (dlatent,) = torch.autograd.grad(out, (latent,), dout)
+        assert torch.equal(dlatent, torch.zeros_like(dlatent))
 
         if rank == 0:
             q, latent, dout, selected = (tensor.to(device) for tensor in inputs)
@@ -121,13 +132,15 @@ def _worker(world_rank, rendezvous):
                 expected = expected.detach().float()
                 relative_l2 = ((result.float() - expected).norm() / expected.norm()).item()
                 assert relative_l2 < limit, f"{name} relative L2 was {relative_l2:.6g}"
+
     finally:
         if group is not None:
             dist.destroy_process_group(group)
         dist.destroy_process_group()
 
 
-def test_sparse_mla_cp_matches_unsharded(tmp_path):
+@pytest.mark.parametrize("accumulation", ["fp16", "fp32"])
+def test_sparse_mla_cp_matches_unsharded(tmp_path, accumulation):
     if not dist.is_available() or not dist.is_nccl_available():
         pytest.skip("requires NCCL")
     if torch.cuda.device_count() < _WORLD_SIZE or any(
@@ -140,4 +153,4 @@ def test_sparse_mla_cp_matches_unsharded(tmp_path):
         installed = None
     if installed != _FA4_VERSION:
         pytest.skip(f"requires flash-attn-4=={_FA4_VERSION}")
-    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=_WORLD_SIZE, join=True)
+    mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), accumulation), nprocs=_WORLD_SIZE, join=True)

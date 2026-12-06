@@ -20,7 +20,7 @@ def _convert_lse(source, result, count, block: tl.constexpr):
 
 @triton.jit
 def _merge_half(accum, slab, overflow, count, block: tl.constexpr):
-    offset = tl.program_id(0) * block + tl.arange(0, block)
+    offset = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
     valid = offset < count
     part = tl.load(slab + offset, valid, other=0).to(tl.float32)
     value = tl.load(accum + offset, valid, other=0) + part
@@ -73,7 +73,6 @@ def _hot_chunks(indices, context, chunk, causal):
     )
     _mark_hot_chunks[(n_chunks, triton.cdiv(buckets, 2048))](counts, flags, buckets, _HALF_EXACT_COUNT, 2048)
     return flags.tolist()
-
 
 
 @triton.jit

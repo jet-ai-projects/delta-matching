@@ -73,6 +73,24 @@ def test_empty_rows_and_single_input_gradient():
     assert not latent.grad.any()
 
 
+def test_sparse_mla_accepts_unaligned_contiguous_indices(mla_runtime):
+    rng = torch.Generator(device="cuda").manual_seed(729)
+    q = torch.randn((1, 9, 64, 512), generator=rng, device="cuda", dtype=torch.bfloat16).requires_grad_()
+    latent = torch.randn((1, 17, 512), generator=rng, device=q.device, dtype=q.dtype).requires_grad_()
+    dout = torch.randn(q.shape, generator=rng, device=q.device, dtype=q.dtype)
+    storage = torch.full((1 + 9 * 128,), -1, device=q.device, dtype=torch.int32)
+    selected = storage[1:].view(1, 9, 128)
+    selected[..., :5] = torch.randint(0, 17, (1, 9, 5), generator=rng, device=q.device, dtype=torch.int32)
+    assert selected.is_contiguous() and selected.data_ptr() % 16
+
+    def run(indices):
+        output = sparse_mla(q, latent, indices, query_chunk=7, accumulation="fp32")
+        return output, *torch.autograd.grad(output, (q, latent), dout)
+
+    for result, expected in zip(run(selected), run(selected.clone()), strict=True):
+        torch.testing.assert_close(result, expected)
+
+
 @pytest.mark.parametrize("context,causal,cta_override", [(65, True, None), (19, True, None), (19, False, "0")])
 def test_sparse_mla_matches_encoded_reference(mla_runtime, monkeypatch, context, causal, cta_override):
     from delta_matching.mla_quant import quantize_e4m3
