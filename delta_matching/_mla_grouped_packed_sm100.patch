@@ -1,0 +1,107 @@
+--- a/flash_bwd_mla_sm100.py
++++ b/flash_bwd_mla_sm100.py
+@@ -82,4 +82,15 @@
+ 
+ 
++@dsl_user_op
++def _delta_matching_add_staged(a, b, c, d, dst, *, loc=None, ip=None):
++    llvm.inline_asm(
++        None,
++        [dst.toint(loc=loc, ip=ip).ir_value(),
++         *[x.bitcast(cutlass.Uint16).ir_value(loc=loc, ip=ip) for x in (a, b, c, d)]],
++        '{ .reg .b32 h0, h1; mov.b32 h0, {$1, $2}; mov.b32 h1, {$3, $4}; red.relaxed.gpu.global.add.noftz.v2.f16x2 [$0], {h0, h1}; }', 'l,h,h,h,h', has_side_effects=True, is_align_stack=False,
++        asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
++    )
++
++
+ class FlashAttentionSparseMLABackwardSm100:
+     # Extra ptxas flags (part of the compile key): 280-1048 B/thread of local memory at the
+@@ -99,5 +110,7 @@
+         use_clc_scheduler: bool = True,
+         recompute_P: bool = False,
++        dlatent_banks: int = 1,
+     ):
++        self.dlatent_banks = dlatent_banks
+         use_cpasync_load_KV = True
+         # recompute_P: instead of loading the fwd-saved p (rescaled by scale_p),
+@@ -395,5 +408,5 @@
+             math.prod(self.tile_dV)
+             * self.num_epi_stages_dV
+-            * self.dtype_acc.width
++            * self.dtype_dV.width
+             // self.score_dtype.width
+         )
+@@ -406,5 +419,5 @@
+         # (64 heads) the guard would only serialize the dO(g+1) loads behind the dV
+         # scatter of group g, so it is compiled out (see AI/SPARSE_MLA_64H.md).
+-        self.dv_staging_aliases_operand = staging_elems == stage_elems
++        self.dv_staging_aliases_operand = False
+         self.num_stages_dV_epi = self.num_stages_dV if self.dv_staging_aliases_operand else 0
+         assert not self.dv_staging_aliases_operand
+@@ -582,9 +595,10 @@
+         assert self.recompute_P and self.pack_gqa and not self.pad_qheads and mQ is None
+         assert mQ8.element_type == mG8.element_type == mV.element_type == self.score_dtype
+-        self.dtype_dV = mdV.element_type
++        self.dtype_dV = cutlass.Float16
++        assert mdV.element_type == cutlass.Float16 and mdK is None
+         self.dtype_scale = Float32
+         self.dtype_index = mIndexTopk.element_type
+         assert self.dtype.width == 16
+-        assert self.dtype_dV.width == 32
++        assert self.dtype_dV.width == 16
+         assert self.dtype_index == Int32
+         if const_expr(mScaleP is not None):
+@@ -1324,5 +1338,5 @@
+         sdVs = [
+             cute.make_tensor(
+-                cute.recast_ptr(sQvt.iterator + offset, sdV_layout_staged.inner, self.dtype_acc),
++                cute.recast_ptr(sQvt.iterator + offset, sdV_layout_staged.inner, self.dtype_dV),
+                 sdV_layout_staged.outer,
+             )
+@@ -3323,8 +3337,8 @@
+ 
+         # 64 threads x 4 values to tile over tile_dV = (64, 32)
+-        tiled_copy_r2s = tiled_copy_2d(self.dtype_acc, 4, 64)
++        tiled_copy_r2s = tiled_copy_2d(self.dtype_dV, 4, 64)
+         thr_copy_r2s = tiled_copy_r2s.get_slice(tidx % 64)
+ 
+-        tiled_copy_s2r = copy_utils.tiled_copy_2d(self.dtype_acc, 8, self.num_epilogue_threads, 4)
++        tiled_copy_s2r = copy_utils.tiled_copy_2d(self.dtype_dV, 8, self.num_epilogue_threads, 4)
+         thr_copy_s2r = tiled_copy_s2r.get_slice(tidx)
+         # ((4,1),1,8,(1,8)):((1,0),0,4,(0,2048)) and (V, M, N, STAGE), per split
+@@ -3386,4 +3400,5 @@
+                 mIndexTopk_cur = mIndexTopk[None, m_block, batch_idx]
+ 
++            bank = m_block % self.dlatent_banks
+             # ==== Mainloop ====
+             for visit in cutlass.range(num_n_block_groups, unroll=1):
+@@ -3419,5 +3434,7 @@
+                         cute.copy(tiled_copy_t2r, tdVtdV_t2r[None, None, i], tdVrdV_cur)
+ 
+-                        tRS_rdV_cur = cute.make_tensor(tdVrdV_cur.iterator, tRS_rdV_cur_shape)
++                        tRS_rdV_cur = cute.make_rmem_tensor(tRS_rdV_cur_shape, self.dtype_dV)
++                        lifted = cute.make_tensor(tdVrdV_cur.iterator, tRS_rdV_cur_shape)
++                        tRS_rdV_cur.store(lifted.load().to(self.dtype_dV))
+ 
+                         stage = 2 * wg_half + (i % 2)
+@@ -3426,5 +3443,5 @@
+                         self.epi_barrier.arrive_and_wait()
+ 
+-                        tSR_rdV = cute.make_rmem_tensor(tdVrdV_out_shape, dtype=self.dtype_acc)
++                        tSR_rdV = cute.make_rmem_tensor(tdVrdV_out_shape, dtype=self.dtype_dV)
+ 
+                         for w in cutlass.range_constexpr(2):
+@@ -3463,5 +3480,5 @@
+                                     )
+                                     dv_offset += tdVcdV[0, j, 0][1]
+-                                    gmem_coord = (gmem_n_idx, dv_offset)
++                                    gmem_coord = (gmem_n_idx * self.dlatent_banks + bank, dv_offset)
+                                     dV_gmem_ptr = elem_pointer(mdV_cur, gmem_coord)
+ 
+@@ -3470,5 +3487,5 @@
+                                     c = tSR_rdV[2, j, 0, w]
+                                     d = tSR_rdV[3, j, 0, w]
+-                                    atomic_add_fp32x4(a, b, c, d, dV_gmem_ptr)
++                                    _delta_matching_add_staged(a, b, c, d, dV_gmem_ptr)
+ 
+                     consumer_state_dV.advance()

@@ -19,6 +19,9 @@ test = ["pytest"]
 [tool.setuptools]
 packages = ["delta_matching", "delta_matching.sm100"]
 
+[tool.setuptools.package-data]
+delta_matching = ["_mla_*_sm100.patch"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"

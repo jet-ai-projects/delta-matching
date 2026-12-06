@@ -1,0 +1,153 @@
+--- a/flash_bwd_mla_dq_dqv_sm100_h64.py
++++ b/flash_bwd_mla_dq_dqv_sm100_h64.py
+@@ -50,4 +50,15 @@
+ from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManagerH64
+ from flash_attn.cute.utils import get_batch_from_cu_tensor
++
++
++@cute.jit
++def _grouped_tile_plan(limit: Int32):
++    complete = (limit // 4) * 4
++    complete = complete if complete < 2048 else Int32(2048)
++    tiles = (complete + 127) // 128
++    return tiles, tiles + Int32(limit % 4 != 0)
++
++
++from delta_matching._mla_gain_epilogue import _power_of_two_scale, _round_scaled_bf16
+ 
+ 
+@@ -121,5 +132,5 @@
+         # the 232,448-B cap (3 x 73,728 + 2 x 8,192 = 237,568).
+         self.num_stages_dS = 4
+-        self.num_stages_KV = 2
++        self.num_stages_KV = 4
+         self.num_stages_acc = 1
+         self.num_stages_epi = 2  # dQv epilogue smem tiles (dQ has one)
+@@ -139,4 +150,7 @@
+         mCuSeqlensQ: Optional[cute.Tensor] = None,
+         mCuSeqlensK: Optional[cute.Tensor] = None,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
++        mReplayGain: Optional[cute.Tensor] = None,
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+@@ -470,4 +484,8 @@
+             self.tile_sched_params,
+             seqlen_k,
++            seqlen_q,
++            mDsScale,
++            mLatentScale,
++            mReplayGain,
+         ).launch(
+             grid=grid,
+@@ -510,4 +528,8 @@
+         tile_sched_params: utils.ClcDynamicPersistentTileSchedulerParams,
+         seqlen_k_static: Int32,
++        seqlen_q_static: Int32,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
++        mReplayGain: Optional[cute.Tensor] = None,
+     ):
+         """
+@@ -656,5 +678,4 @@
+             mdQv, cute.slice_(self.mma_tiler_dQv, (None, None, 0)), (None, None, None)
+         )
+-        k_tile_cnt = cute.size(gdS, mode=[3])
+ 
+         # ------------------------------------------------------------------ #
+@@ -749,5 +770,11 @@
+ 
+                 # ---- mainloop ----
++                limit = token + 1 + seqlen_k_static - seqlen_q_static
++                complete = min((limit // 4) * 4, Int32(2048))
++                tail = limit % 4
++                complete_tiles = (complete + 63) // 64
++                k_tile_cnt = complete_tiles + Int32(tail != 0)
+                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
++                    physical = k_tile if k_tile < complete_tiles else Int32(32)
+                     pipeline_dS.producer_acquire(producer_state_dS)
+                     index_dS = producer_state_dS.index
+@@ -756,5 +783,5 @@
+                     cute.copy(
+                         tma_atom_dS,
+-                        tdSgdS_slice[(None, k_tile)],
++                        tdSgdS_slice[(None, physical)],
+                         tdSsdS[(None, index_dS)],
+                         tma_bar_ptr=pipeline_dS.producer_get_barrier(producer_state_dS),
+@@ -852,6 +879,13 @@
+ 
+                 # ---- K/V gather mainloop: indices two blocks ahead in two register sets ----
+-                gather.load_index_topk(Int32(0), 0)
+-                gather.load_index_topk(Int32(1), 1)
++                limit = token + 1 + seqlen_k_static - seqlen_q_static
++                complete = min((limit // 4) * 4, Int32(2048))
++                tail = limit % 4
++                complete_tiles = (complete + 63) // 64
++                k_tile_cnt = complete_tiles + Int32(tail != 0)
++                first = Int32(0) if complete_tiles > 0 else Int32(32)
++                gather.load_index_topk(first, 0)
++                second = Int32(1) if complete_tiles > 1 else Int32(32)
++                gather.load_index_topk(second, 1)
+                 for it in cutlass.range(k_tile_cnt // 2, unroll=1):
+                     for buf in cutlass.range_constexpr(2):
+@@ -869,5 +903,13 @@
+                             n_prefetch if n_prefetch < k_tile_cnt else Int32(k_tile_cnt - 1)
+                         )
+-                        gather.load_index_topk(n_prefetch, buf)
++                        physical = n_prefetch if n_prefetch < complete_tiles else Int32(32)
++                        gather.load_index_topk(physical, buf)
++                if k_tile_cnt % 2 != 0:
++                    stage = producer_state_KV.index
++                    pipeline_KV.producer_acquire(producer_state_KV)
++                    gather.load_X(mV_cur, sV[None, None, None, stage], "V", 0)
++                    cute.arch.cp_async_commit_group()
++                    pipeline_KV.sync_object_full.arrive_cp_async_mbarrier(stage)
++                    producer_state_KV.advance()
+ 
+                 # ---- Advance to next tile ----
+@@ -923,4 +965,10 @@
+ 
+                 # ---- Mma mainloop ----
++                token, _, _ = work_tile.tile_idx
++                limit = token + 1 + seqlen_k_static - seqlen_q_static
++                complete = min((limit // 4) * 4, Int32(2048))
++                tail = limit % 4
++                complete_tiles = (complete + 63) // 64
++                k_tile_cnt = complete_tiles + Int32(tail != 0)
+                 for k_tile in cutlass.range(k_tile_cnt, unroll=1):
+                     pipeline_dS.consumer_wait(consumer_state_dS)
+@@ -1128,4 +1176,20 @@
+                             pipeline_epi.producer_commit()
+ 
++                ds_scale = mDsScale[0, token]
++                latent_scale = mLatentScale[0, 0]
++                gain = mReplayGain[0, 0]
++                ds_exp, ds_valid = _power_of_two_scale(ds_scale)
++                c_exp, c_valid = _power_of_two_scale(latent_scale)
++                g_exp, g_valid = _power_of_two_scale(gain)
++                exponent = ds_exp + c_exp + g_exp
++                exact_scales = ds_valid and c_valid and g_valid
++                # Finite FP8 products lie on the 2^-18 lattice. Within
++                # this range their nonzero sums need no FP32 subnormal.
++                fast = exponent >= -108 and exponent <= 127
++                scale = cutlass.Float32(1.)
++                if exact_scales and fast:
++                    scale = ((exponent + 127) << 23).bitcast(cutlass.Float32)
++                elif not exact_scales:
++                    scale = (ds_scale * latent_scale) * gain
+                 # ---- dQv: two N tiles x subtiles through the 2-stage smem ring ----
+                 for n_tile in cutlass.range_constexpr(self.num_hdimv_ntiles):
+@@ -1135,7 +1199,10 @@
+                         cute.arch.fence_view_async_tmem_load()
+                         # convert to output dtype
+-                        tRS_rdQv.store(
+-                            tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
+-                        )
++                        raw = tiled_copy_dQv_r2s.retile(tTR_dQvrAcc)
++                        if exact_scales and not fast:
++                            for i in cutlass.range_constexpr(cute.size(raw)):
++                                tRS_rdQv[i] = _round_scaled_bf16(raw[i], exponent)
++                        else:
++                            tRS_rdQv.store((raw.load() * scale).to(self.dq_dtype))
+                         epi_buffer = epi_subtile_counter % self.num_stages_epi
+                         if warp_idx == self.epilogue_warp_ids[0]:

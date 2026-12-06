@@ -1,0 +1,2 @@
+# A space prefix marks unchanged lines in the checked-in unified diffs.
+delta_matching/_mla_*_sm100.patch whitespace=-blank-at-eol
