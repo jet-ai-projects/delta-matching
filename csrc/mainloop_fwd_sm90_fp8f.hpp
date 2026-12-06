@@ -235,7 +235,9 @@ struct CollectiveMainloopFwdSm90Fp8F {
     static constexpr int kColsPerGroup = kRowcol / kGroups;                // rowcol fragment columns per group (8 / 16 / 16)
     static constexpr int kAtomsPerGroup = kQuantKeys / 32;                 // fp8 k-atoms per group in the PV chain (1 at d256, 2 at hd128)
     static_assert(kBlockM % kQuantRowsQ == 0 || (kBlockM % 64 == 0 && kQuantRowsQ % 64 == 0), "delta_matching: each 64-row WG must sit in one Q scale block");
-    static constexpr int kPVNSplit = LargeHeadDimV ? 1 : (kHeadDimV >= 256 ? FA3FP8F_TP_NSPLIT : FA3FP11_HD128_NSPLIT);
+    static constexpr int kPVNSplit = LargeHeadDimV ? 1 : (
+        kHeadDimV >= 256 ? FA3FP8F_TP_NSPLIT :
+        (kHeadDimV == 128 && VTwin_ && !Is_causal ? 2 : FA3FP11_HD128_NSPLIT));
     static_assert(kHeadDimV % (8 * kPVNSplit) == 0, "delta_matching fwd: kPVNSplit must divide kHeadDimV/8");
     using TileShape_MNK_PVAtom = Shape<decltype(get<0>(TileShape_MNK{})),
                                        Int<kHeadDimV / kPVNSplit>,
@@ -891,7 +893,13 @@ struct CollectiveMainloopFwdSm90Fp8F {
         auto shape_V = make_shape(params.headdim_v, get<0>(params.shape_K), get<2>(params.shape_K), get<3>(params.shape_K));
         Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, bidh_kv, _);
 
-        Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));  // (M, K)
+        // A padded cluster mate consumes every K/V stage. Reuse the last
+        // valid Q tile for the unused columns to avoid any whole-OOB TMA load.
+        int q_load_block = m_block;
+        if constexpr (kHeadDim == 128 && VTwin_ && !Is_causal && size<0>(ClusterShape{}) > 1) {
+            q_load_block = min(m_block, (seqlen_info.seqlen_q - 1) / kBlockM);
+        }
+        Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(q_load_block, _0{}));  // (M, K)
         // if (cute::thread0()) { printf("Varlen = %d, params.leftpad_k = %p, leftpad_k = %d\n", Varlen, params.leftpad_k, leftpad_k); }
         Tensor gK_TMA = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}, _0{}), mK_TMA), select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}, _));  // (N, K, _, _)
         Tensor gVt_TMA = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_k, _0{}), mVt_TMA), select<1, 2>(TileShape_MNK_PV{}), make_coord(_0{}, _, _));  // (K, N, _, _)
@@ -1633,6 +1641,9 @@ struct CollectiveMainloopFwdSm90Fp8F {
             };
 
             fq8_prep();   // the prologue tile
+            // Rebase the old output before either split PV slab is promoted.
+            static constexpr bool kSplitRebase = kSchedPVFirst && kFwdLazy && kHeadDim == 128
+                && kGroups == 2 && kPVNSplit == 2;
 
             // The four-group PV chain for ONE head-dim slab.  With Defer, the
             // group-3 sub-gemm is left IN FLIGHT and its promote is issued by
@@ -1862,7 +1873,7 @@ struct CollectiveMainloopFwdSm90Fp8F {
                     // The lazy rebase, rho and promote weight depend only on the consumed tile, so they run before the
                     // ring turn; the turn keeps the PV sub-gemms, the rescale, the promote and the QK issue.
                     static constexpr bool kPreTurn = kFwdLazy && kGroups == 2 && kPVNSplit == 1;
-                    if constexpr (kPreTurn) { fq8_lazy_rebase(cute::bool_constant<Check_inf>{}); }
+                    if constexpr (kPreTurn || kSplitRebase) { fq8_lazy_rebase(cute::bool_constant<Check_inf>{}); }
                     static_assert(!kPreTurn || kPreW);
                     typename Softmax::TensorT pre_r1_, pre_w_;
                     pre_r1_(0) = fq8_pre_r1[0]; pre_r1_(1) = fq8_pre_r1[1]; pre_w_(0) = fq8_pre_w[0]; pre_w_(1) = fq8_pre_w[1];
@@ -1907,7 +1918,7 @@ struct CollectiveMainloopFwdSm90Fp8F {
                     // w_3 = v8sc_3 * 2^(ms_3 - m*l2) needs the CONSUMED tile's
                     // ms_[3] AND its running max; max_get_scale_grouped below
                     // destroys both, so every promote of this tile must precede it.
-                    fq8_lazy_rebase(cute::true_type{});   // before the promote: keeps its weight bounded
+                    if constexpr (!kSplitRebase) { fq8_lazy_rebase(cute::true_type{}); }
                     fq8_promote_last(tOrD);
                     }
                     pipeline_v.consumer_release(smem_pipe_read_v);  // release V
@@ -2019,6 +2030,7 @@ struct CollectiveMainloopFwdSm90Fp8F {
             // touches only row stats, never ms_ or row_max, so w_3 is still
             // valid after it).
             if constexpr (kD256AD) { softmax.rescale_o(tOrO, scores_scale); }   // the last step's deferred alpha
+            if constexpr (kSplitRebase) { fq8_lazy_rebase(cute::true_type{}); }
             auto tOrD = make_tOrD();
             fq8_pv_tile(tOrV(_, _, _, smem_pipe_read.index()), tOrD);
             // ## V3-TILEPROMOTE: tOrO is in TRUE exp(-m) units, so finalize is
@@ -2035,7 +2047,7 @@ struct CollectiveMainloopFwdSm90Fp8F {
             warpgroup_wait<0>();
             // The last tile's promote: ms_[3] and row_max are final and finalize
             // did not touch them.
-            fq8_lazy_rebase(cute::true_type{});
+            if constexpr (!kSplitRebase) { fq8_lazy_rebase(cute::true_type{}); }
             fq8_promote_last(tOrD);
             pipeline_v.consumer_release(smem_pipe_read);  // release V, otherwise producers will hang
             if constexpr (kFwdLazy) {   // tOrO is in the reference basis: O = O_ref * 2^(mref - m l2) / l

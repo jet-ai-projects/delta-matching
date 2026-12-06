@@ -133,10 +133,14 @@ or a single rank when distributed is uninitialized.
 Keep the group alive through backward. The output is the local zigzag shard.
 The caller handles any output gathering and parameter gradient synchronization.
 Forward saves the local encoded Q/K/V and log-sum-exp. Backward replays
-encoded K/V to compute matched delta and gradients, and uses workspace-free dS
-recomputation on SM90 and D256 SM100. The same API supports first-order
+encoded K/V to compute matched delta and gradients. On SM90, supported D128
+and D256 shapes reuse bounded panels of E4M3 dS in the native backward. Other
+SM90 shapes use dS recomputation, as does D256 SM100. The same API supports first-order
 `torch.compile(matched_attention, fullgraph=True)` with CUDA Graph capture
 disabled for the CP custom operators.
+
+The SM90 panel capacity is controlled by `DM_BWD_WS_LIMIT_GB` (default 8 GiB).
+Shapes or capacities outside the native panel policy use the recomputing path.
 
 ## Sparse absorbed MLA on SM100
 

@@ -36,15 +36,22 @@ def _backend(q):
 
 def _run_forward(q, k, v, ring, backend, options):
     query, kv = backend.prepare(q, k, v, q.shape[-1] ** -0.5, group=ring.group, **options)
-    out, lse, _ = _forward(backend, query, kv, ring, q.shape[1] // 2, ())
+    if hasattr(backend, "ring_forward"):
+        out, lse, query, kv = backend.ring_forward(query, kv, ring)
+    else:
+        out, lse, _ = _forward(backend, query, kv, ring, q.shape[1] // 2, ())
     return out.bfloat16(), (lse, query.codes, query.scales, *kv)
 
 
 def _run_backward(grad_out, saved, ring, backend, options):
     lse, codes, scales, *kv = saved
-    block = codes.shape[1] // 2
-    state = backend.prepare_backward(backend.Query(codes, scales, **options), grad_out.contiguous())
+    query = backend.Query(codes, scales, **options)
     kv = tuple(kv)
+    if hasattr(backend, "ring_backward"):
+        grads = backend.ring_backward(query, grad_out, lse, kv, ring)
+        return tuple(grad.bfloat16() for grad in grads)
+    block = codes.shape[1] // 2
+    state = backend.prepare_backward(query, grad_out.contiguous())
     lse_rows = _row_slices(lse, ring, block)
     delta, _ = _matched_delta(backend, state, _steps(ring, _rotate_kv(ring, kv), block),
                               lse_rows, False, None, None)

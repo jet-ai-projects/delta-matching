@@ -205,22 +205,29 @@ struct P2Params {
     int64_t dqa_row_stride, dqa_head_stride;
     int dq_acc_mode;
     int nbatch;
+    int query_begin;
+    int key_begin, full_query_tiles, full_key_tiles;
+    float* panel_dq;
+    float* panel_psi_max;
 };
 
-template <bool Is_causal>
+template <bool Is_causal, bool QueryBanded = false, bool TwoAxis = false>
 __global__ void __launch_bounds__(128, 1)
 fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     extern __shared__ char smem_raw[];
     auto& shared = *reinterpret_cast<SharedStorage*>(smem_raw);
     int const mb = params.nbm - 1 - blockIdx.x;   // longest-first
-    bool const loopb = params.dq_acc != nullptr;   // ## CP ring: batch loop inside the CTA
+    int const absolute_mb = QueryBanded ? params.query_begin + mb : mb;
+    bool const loopb = !TwoAxis && params.dq_acc != nullptr;   // ## CP ring: batch loop inside the CTA
     int const nbat = loopb ? params.nbatch : 1;
     int const bh = blockIdx.y;                      // loopb: the head (batch 0); else b * h + head
     // ## Delta-Matching-128 FIX (M19): the d256 form `mb + 1` assumes kBM == kBK (64-key tiles).  At hd128 the
     // dS' tiles are 128 keys wide (kBK = 2 kBM): the last tile a causal row block reads is the one holding its last
     // row's diagonal key, nb_end = ((mb + 1) kBM - 1) / kBK + 1 (= mb/2 + 1); pass 1 writes exactly these tiles
     // (m_block_min = 2 nb), and every tile beyond is UNWRITTEN workspace (the nondeterministic NaN dq of an earlier build).
-    int const nb_end1 = Is_causal ? (((mb + 1) * kBM - 1) / kBK + 1) : params.nbn;   // tiles per batch
+    int const absolute_end = Is_causal ? absolute_mb / 2 + 1 : (TwoAxis ? params.full_key_tiles : params.nbn);
+    int const key_begin = TwoAxis ? params.key_begin : 0;
+    int const nb_end1 = TwoAxis ? min(params.nbn, absolute_end - key_begin) : absolute_end;
     int const nb_end = nb_end1 * nbat;                                                  // ## CP ring: the whole tile stream
     int const tid = threadIdx.x;
 
@@ -258,6 +265,11 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     Tensor cC = cute::make_identity_tensor(make_shape(Int<kBM>{}, Int<kBD>{}));
     Tensor tCcC = wg_mma.partition_C(cC);
     float* const smem_dq = shared.smem_dq.data();
+    int64_t const carry_row = int64_t(bh) * params.full_query_tiles + absolute_mb;
+    float* carry_dq = nullptr;
+    if constexpr (TwoAxis) {
+        if (params.panel_dq != nullptr) { carry_dq = params.panel_dq + carry_row * kBM * kBD; }
+    }
 
     // ## FP11-M3: cooperative zero-init of the persistent dQ accumulator,
     // before the pipeline warmup.  Each thread zeroes exactly its own
@@ -267,7 +279,11 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     for (int i = 0; i < size(acc); i += 2) {
         int const m = get<0>(tCcC(i));
         int const d = get<1>(tCcC(i));
-        *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) = make_float2(0.0f, 0.0f);
+        float2 initial = make_float2(0.0f, 0.0f);
+        if constexpr (TwoAxis) {
+            if (key_begin > 0) { initial = *reinterpret_cast<float2 const*>(carry_dq + m * kBD + d); }
+        }
+        *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) = initial;
     }
 
     // Tiles are issued in order: the (batch, tile) cursor advances incrementally and the batch's TMA partitions are rebuilt
@@ -285,7 +301,7 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
             shared.full_bar[s].arrive_and_expect_tx(kTxBytes);
             auto& bar = reinterpret_cast<uint64_t&>(shared.full_bar[s]);
             copy(params.tma_a.with(bar, 0 /*mcast*/), tAgA(_, is_nb), tAsA(_, s));
-            copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, is_nb), tBsB(_, s));
+            copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, key_begin + is_nb), tBsB(_, s));
             if (++is_nb == nb_end1) {
                 is_nb = 0;
                 if (++is_g < nbat) { tAgA = mkA(is_g); tBgB = mkB(is_g); }
@@ -324,6 +340,9 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     // to M2's on any psi field.
     float psi_w = 0.0f;
     float psi_max = 0.0f;
+    if constexpr (TwoAxis) {
+        if (key_begin > 0) { psi_max = params.panel_psi_max[carry_row]; }
+    }
     // psi of tile nb is loaded one iteration early, so its load latency overlaps the barrier wait.
     float psi_pf = nb_end > 0 ? psi_next() : 0.0f;
     #pragma unroll 1
@@ -401,7 +420,7 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
         // explicit re-zero: the next window's first taken wgmma starts with
         // scale_d = 0.  An all-skipped window (psi_w == 0) promotes nothing.
         // Placed after issue(nxt) so the promote overlaps the next TMA loads.
-        if ((nb & (kPromoteTiles - 1)) == kPromoteTiles - 1 || nb == nb_end - 1) {
+        if (((key_begin + nb) & (kPromoteTiles - 1)) == kPromoteTiles - 1 || nb == nb_end - 1) {
             if (psi_w != 0.0f) {
                 #pragma unroll
                 for (int i = 0; i < size(acc); i += 2) {
@@ -415,6 +434,20 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
                 }
                 psi_w = 0.0f;
             }
+        }
+    }
+
+    if constexpr (TwoAxis) {
+        if (key_begin + nb_end1 < absolute_end) {
+            #pragma unroll
+            for (int i = 0; i < size(acc); i += 2) {
+                int const m = get<0>(tCcC(i));
+                int const d = get<1>(tCcC(i));
+                *reinterpret_cast<float2*>(carry_dq + m * kBD + d) =
+                    *reinterpret_cast<float2 const*>(&smem_dq[m * kDqPitch + d]);
+            }
+            if (tid == 0) { params.panel_psi_max[carry_row] = psi_max; }
+            return;
         }
     }
 
@@ -438,7 +471,7 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     }
     auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
         + int64_t(b_idx) * params.dq_batch_stride + int64_t(h_idx) * params.dq_head_stride
-        + int64_t(mb) * kBM * params.dq_row_stride;
+        + int64_t(absolute_mb) * kBM * params.dq_row_stride;
     // wgmma C fragment: even/odd i are column-adjacent -> packed u32 stores.
     #pragma unroll
     for (int i = 0; i < size(acc); i += 2) {
@@ -452,17 +485,283 @@ fq8_dq_pass2_kernel_hd128(CUTE_GRID_CONSTANT P2Params const params) {
     }
 }
 
+constexpr int kSplitResidentStages = 2;
+constexpr int kSplitRegisterPairs = 5;
+constexpr int kSplitSharedPairs = 16 - kSplitRegisterPairs;
+using SplitResidentA = decltype(tile_to_shape(SmemLayoutAtomA{}, Shape<_64, _128, _2>{}));
+using SplitResidentB = decltype(tile_to_shape(SmemLayoutAtomB{}, Shape<_128, _128, _2>{}));
+
+struct SplitResidentStorage {
+    cute::array_aligned<Element, cute::cosize_v<SplitResidentA>, 1024> smem_a;
+    cute::array_aligned<Element, cute::cosize_v<SplitResidentB>, 1024> smem_b;
+    cute::array_aligned<float2, kSplitSharedPairs * 256, 1024> smem_dq;
+    alignas(16) cutlass::arch::ClusterTransactionBarrier full_bar[kSplitResidentStages];
+};
+static_assert(sizeof(SplitResidentStorage) == 72704);
+
+__global__ void __launch_bounds__(256, 3)
+fq8_dq_pass2_split_output_three_resident_hd128(CUTE_GRID_CONSTANT P2Params const params);
+
+#ifdef DM_D128_CP_PANELS
+__global__ void __launch_bounds__(256, 3)
+fq8_dq_pass2_split_output_three_resident_hd128(CUTE_GRID_CONSTANT P2Params const params) {
+    constexpr bool Is_causal = false, QueryBanded = true, TwoAxis = true;
+    constexpr int HalfChannels = kBD / 2;
+    using HalfTile = Shape<Int<kBM>, Int<HalfChannels>, Int<kBK>>;
+    using HalfMma = decltype(cute::make_tiled_mma(
+        cute::GMMA::ss_op_selector<Element, Element, float, HalfTile,
+                                   GMMA::Major::K, GMMA::Major::K>(),
+        Layout<Shape<_1, _1, _1>>{}));
+    static_assert(sizeof(SplitResidentStorage) == 72704);
+    extern __shared__ char smem_raw[];
+    auto& shared = *reinterpret_cast<SplitResidentStorage*>(smem_raw);
+    int const mb = params.nbm - 1 - blockIdx.x;   // longest-first
+    int const absolute_mb = QueryBanded ? params.query_begin + mb : mb;
+    int const bh = blockIdx.y;
+    // ## Delta-Matching-128 FIX (M19): the d256 form `mb + 1` assumes kBM == kBK (64-key tiles).  At hd128 the
+    // dS' tiles are 128 keys wide (kBK = 2 kBM): the last tile a causal row block reads is the one holding its last
+    // row's diagonal key, nb_end = ((mb + 1) kBM - 1) / kBK + 1 (= mb/2 + 1); pass 1 writes exactly these tiles
+    // (m_block_min = 2 nb), and every tile beyond is UNWRITTEN workspace (the nondeterministic NaN dq of an earlier build).
+    int const absolute_end = Is_causal ? absolute_mb / 2 + 1 : (TwoAxis ? params.full_key_tiles : params.nbn);
+    int const key_begin = TwoAxis ? params.key_begin : 0;
+    int const nb_end = min(params.nbn, absolute_end - key_begin);
+    int const tid = threadIdx.x;
+
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < kSplitResidentStages; ++s) { shared.full_bar[s].init(1); }
+    }
+    cutlass::arch::fence_barrier_init();
+    __syncthreads();
+
+    Tensor sA = make_tensor(make_smem_ptr(shared.smem_a.data()), SplitResidentA{});
+    Tensor sB = make_tensor(make_smem_ptr(shared.smem_b.data()), SplitResidentB{});
+    Tensor mA = params.tma_a.get_tma_tensor(params.shape_a);
+    Tensor mB = params.tma_b.get_tma_tensor(params.shape_b);
+    // ## CP ring: A / B sliced per (batch, tile) at issue time; bh0 = batch-0 (b * h + head) index.
+    int const b0 = bh / params.h;
+    int const hq = bh % params.h;
+    // ## FP11-M16 (native GQA): B operand indexed by KV head.
+    int const h_kv = hq / (params.h / params.h_k);
+    auto blkA = params.tma_a.get_slice(_0{});
+    auto blkB = params.tma_b.get_slice(_0{});
+    Tensor tAsA = group_modes<0, 3>(blkA.partition_D(sA));              // (TMA, stages)
+    Tensor tBsB = group_modes<0, 3>(blkB.partition_D(sB));
+
+    int const channel_begin = (tid / 128) * HalfChannels;
+    HalfMma tiled_mma;
+    auto wg_mma = tiled_mma.get_thread_slice(tid % 128);
+    Tensor tCrA = wg_mma.partition_fragment_A(sA);   // GMMA descriptors (MMA, M, K, stages)
+    auto banked_B = flat_divide(sB, Shape<_64, _128>{});
+    auto half_B = banked_B(_, _, tid / 128, _0{}, _);
+    Tensor tCrB = wg_mma.partition_fragment_B(half_B);
+    Tensor acc = partition_fragment_C(tiled_mma, select<0, 1>(HalfTile{}));
+    static_assert(CUTE_STATIC_V(size(acc)) == 32);
+    clear(acc);
+
+    // wgmma C fragment coordinates: even/odd i are column-adjacent (d, d+1),
+    // so i steps of 2 index 8-byte-aligned float2 slots.  The SAME (m, d)
+    // map keys smem_dq ownership (promote + zero-init) and the epilogue.
+    Tensor cC = cute::make_identity_tensor(make_shape(Int<kBM>{}, Int<HalfChannels>{}));
+    Tensor tCcC = wg_mma.partition_C(cC);
+    float2 promoted_registers[kSplitRegisterPairs]{};
+    float2* const promoted_shared = shared.smem_dq.data() + tid;
+    auto promoted_load = [&](int i) {
+        int const pair = i / 2;
+        return pair < kSplitRegisterPairs ? promoted_registers[pair] : promoted_shared[(pair - kSplitRegisterPairs) * 256];
+    };
+    auto promoted_store = [&](int i, float2 value) {
+        int const pair = i / 2;
+        if (pair < kSplitRegisterPairs) { promoted_registers[pair] = value; }
+        else { promoted_shared[(pair - kSplitRegisterPairs) * 256] = value; }
+    };
+    int64_t const carry_row = int64_t(bh) * params.full_query_tiles + absolute_mb;
+    float* carry_dq = nullptr;
+    if constexpr (TwoAxis) {
+        if (params.panel_dq != nullptr) { carry_dq = params.panel_dq + carry_row * kBM * kBD; }
+    }
+
+    // ## FP11-M3: cooperative zero-init of the persistent dQ accumulator,
+    // before the pipeline warmup.  Each thread zeroes exactly its own
+    // fragment-owned slots, so no extra __syncthreads is needed anywhere:
+    // every later access to these slots is by the writing thread itself.
+    #pragma unroll
+    for (int i = 0; i < size(acc); i += 2) {
+        int const m = get<0>(tCcC(i));
+        int const d = get<1>(tCcC(i)) + channel_begin;
+        float2 initial = make_float2(0.0f, 0.0f);
+        if constexpr (TwoAxis) {
+            if (key_begin > 0) { initial = *reinterpret_cast<float2 const*>(carry_dq + m * kBD + d); }
+        }
+        promoted_store(i, initial);
+    }
+
+    auto tAgA = group_modes<0, 3>(blkA.partition_S(mA(_, _, _, mb, bh)));
+    auto key_blocks = flat_divide(mB(_, _, h_kv, b0), Shape<Int<kBD>, Int<kBK>>{});
+    auto tBgB = group_modes<0, 3>(blkB.partition_S(key_blocks(_, _, _0{}, _)));
+    auto issue = [&](int tile) {
+        if (tid == 0) {
+            int const s = tile % kSplitResidentStages;
+            shared.full_bar[s].arrive_and_expect_tx(kTxBytes);
+            auto& bar = reinterpret_cast<uint64_t&>(shared.full_bar[s]);
+            copy(params.tma_a.with(bar, 0), tAgA(_, tile), tAsA(_, s));
+            copy(params.tma_b.with(bar, 0), tBgB(_, key_begin + tile), tBsB(_, s));
+        }
+    };
+    #pragma unroll 1
+    for (int t = 0; t < (kSplitResidentStages < nb_end ? kSplitResidentStages : nb_end); ++t) { issue(t); }
+    float const* psi_p = params.ptr_psi + (int64_t(bh) * params.nbm + mb) * params.nbn;
+
+    // ## FP11-M3 window state: psi_w = the last TAKEN psi in the CURRENT
+    // window (acc's units), 0.0f = window empty (no taken tile yet: skip the
+    // rescale; acc is zero there anyway).  psi_max stays ROW-GLOBAL: the M2
+    // F2b dominance predicate is unchanged, so the skip set is bit-identical
+    // to M2's on any psi field.
+    float psi_w = 0.0f;
+    float psi_max = 0.0f;
+    if constexpr (TwoAxis) {
+        if (key_begin > 0) { psi_max = params.panel_psi_max[carry_row]; }
+    }
+    // psi of tile nb is loaded one iteration early, so its load latency overlaps the barrier wait.
+    float psi_pf = nb_end > 0 ? psi_p[0] : 0.0f;
+    #pragma unroll 1
+    for (int nb = 0; nb < nb_end; ++nb) {
+        int const s = nb % kSplitResidentStages;
+        float const psi_cur = psi_pf;
+        if (nb + 1 < nb_end) { psi_pf = psi_p[nb + 1]; }
+        shared.full_bar[s].wait((nb / kSplitResidentStages) & 1);
+        // ## FP11-F2: psi == 0.0f is pass 1's zero-tile sentinel (fully
+        // underflowed or fully masked tile; its dS' codes are exact zeros).
+        // ## FP11-F2b (dominance skip, M2): also skip any tile whose psi sits
+        // > 8 decades below the row's running psi max: its contribution is
+        // < fp32 epsilon of the row's dominant tile (every non-sentinel
+        // tile's max |code| is 448 by construction), while rescaling toward
+        // it would bind the 1e8 up-clamp and compound.  With the skip, every
+        // taken in-window ratio is <= psi_max/psi_cur <= 1e8 exactly.
+        // Healthy tiles run the v10 sequence bit-for-bit within the window
+        // (both predicates are strictly colder than any healthy psi ratio).
+        // A skipped tile is TRANSPARENT to the window (see header): it
+        // contributes exact zeros and leaves psi_w/psi_max untouched.
+        if (psi_cur != 0.0f && !(psi_cur < psi_max * 1e-8f)) {
+            if (psi_w != 0.0f) {   // not the window's first taken tile
+                float ratio = psi_w / psi_cur;
+                ratio = fminf(fmaxf(ratio, 1e-8f), 1e8f);
+                #pragma unroll
+                for (int i = 0; i < size(acc); ++i) { acc(i) *= ratio; }
+                flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(
+                    tiled_mma, tCrA(_, _, _, s), tCrB(_, _, _, s), acc);
+            } else {
+                // Window's first taken tile: acc's logical value is zero, so
+                // start the window's wgmma chain with scale_d = 0 (D = A*B,
+                // value-identical to 0 + A*B) instead of rescaling a zero
+                // fragment; the promote below then need not re-zero acc.
+                // The predicate is warpgroup-uniform (all threads read the
+                // same psi_row), so the wgmma stays converged.
+                flash::gemm</*zero_init=*/true, /*wg_wait=*/0>(
+                    tiled_mma, tCrA(_, _, _, s), tCrB(_, _, _, s), acc);
+            }
+            psi_w = psi_cur;
+            psi_max = fmaxf(psi_max, psi_cur);
+        }
+        // ## FP11-M10 (HANG FIX): unconditional consumer-release
+        // barrier.  This pipeline has NO empty/release mbarrier; v10's safety
+        // invariant was IMPLICIT: every iteration ran the warpgroup-collective
+        // flash::gemm (wg_wait=0), which cannot complete until all 128 threads
+        // issue their part, so thread 0 could never reach issue(nxt) -- the
+        // re-arm of slot s = nb % kSplitResidentStages, in THIS iteration -- while another
+        // warp still spun in full_bar[s].wait(...) on that slot.  The M2
+        // F2/F2b skip predicate above put that collective gemm inside a
+        // data-dependent branch: on a SKIPPED tile the iteration contains no
+        // warpgroup-collective instruction at all, so thread 0 can
+        // arrive_and_expect_tx + TMA-reissue slot s while a descheduled warp
+        // (concurrent-load co-residency: NCCL / other CTAs) is still polling
+        // that mbarrier's parity.  When the reissued load completes, the
+        // parity flips a SECOND time, the lagging warp's try_wait.parity test
+        // goes false again, and it is now one full phase rotation behind: at
+        // the row tail it waits on a phase nothing will ever complete =
+        // permanent spin, wedged CTA, the stream never drains (the observed
+        // matched-mode 8-GPU training hang; matched-only because matched
+        // delta centers dP so tiny-psi skip tiles are common, while stale psi
+        // never trips the predicates and the v10 discipline stays intact).
+        // The fix restores the release EXPLICITLY and unconditionally: no
+        // thread passes this point until every thread has passed wait(nb), so
+        // the re-arm of slot s below can never race a waiter.  Uniform trip
+        // count (nb_end is CTA-uniform), zero arithmetic effect (bitwise-
+        // invisible on every input); on taken tiles the warps are already
+        // converged by wg_wait=0, so the cost is a no-op bar.sync per tile.
+        __syncthreads();
+        int const nxt = nb + kSplitResidentStages;   // slot s fully consumed (wg_wait=0)
+        if (nxt < nb_end) { issue(nxt); }
+        // ## FP11-M3 window boundary: geometry-fixed (every kPromoteTiles-th
+        // tile index + the tail), data-independent.  Promote the window into
+        // smem_dq in TRUE units (fold psi_w NOW: this replaces v10's row-end
+        // psi_last fold) and reset the window psi tracking; acc needs no
+        // explicit re-zero: the next window's first taken wgmma starts with
+        // scale_d = 0.  An all-skipped window (psi_w == 0) promotes nothing.
+        // Placed after issue(nxt) so the promote overlaps the next TMA loads.
+        if (((key_begin + nb) & (kPromoteTiles - 1)) == kPromoteTiles - 1 || nb == nb_end - 1) {
+            if (psi_w != 0.0f) {
+                #pragma unroll
+                for (int i = 0; i < size(acc); i += 2) {
+                    float2 v2 = promoted_load(i);
+                    v2.x = fmaf(acc(i), psi_w, v2.x);
+                    v2.y = fmaf(acc(i + 1), psi_w, v2.y);
+                    promoted_store(i, v2);
+                }
+                psi_w = 0.0f;
+            }
+        }
+    }
+
+    if constexpr (TwoAxis) {
+        if (key_begin + nb_end < absolute_end) {
+            #pragma unroll
+            for (int i = 0; i < size(acc); i += 2) {
+                int const m = get<0>(tCcC(i));
+                int const d = get<1>(tCcC(i)) + channel_begin;
+                *reinterpret_cast<float2*>(carry_dq + m * kBD + d) =
+                    promoted_load(i);
+            }
+            if (tid == 0) { params.panel_psi_max[carry_row] = psi_max; }
+            return;
+        }
+    }
+
+    // Epilogue: smem_dq already holds TRUE unnormalized dQ (psi folded per
+    // window); apply final_scale = sm/256 ONLY.  A row whose every tile was
+    // a sentinel/skip leaves smem_dq at its zero-init: dq is exactly zero.
+    float const fin = params.final_scale;
+    int const b_idx = bh / params.h;
+    int const h_idx = bh % params.h;
+    auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
+        + int64_t(b_idx) * params.dq_batch_stride + int64_t(h_idx) * params.dq_head_stride
+        + int64_t(absolute_mb) * kBM * params.dq_row_stride;
+    // wgmma C fragment: even/odd i are column-adjacent -> packed u32 stores.
+    #pragma unroll
+    for (int i = 0; i < size(acc); i += 2) {
+        int const m = get<0>(tCcC(i));
+        int const d = get<1>(tCcC(i)) + channel_begin;
+        float2 const v2 = promoted_load(i);
+        cutlass::bfloat16_t lo(v2.x * fin), hi(v2.y * fin);
+        uint32_t const pack = (uint32_t(reinterpret_cast<uint16_t const&>(hi)) << 16)
+                            | uint32_t(reinterpret_cast<uint16_t const&>(lo));
+        *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = pack;
+    }
+}
+
+#endif
+
 }  // namespace fq8p2h128
 
 // ## FP11 (M2): v11-specific symbol (the parent's run_fq8_dq_pass2 is a weak
 // template symbol overlapping the other FA3-derived libraries, and the FP11-F2 sentinel
 // makes this function numerically DIVERGENT from v10's: the overlap must be
 // impossible by construction, same rationale as run_flash_bwd_fp11_d256).
-template <bool Is_causal>
+template <bool Is_causal, bool QueryBanded = false, bool TwoAxis = false>
 void run_fq8_dq_pass2_fp11_d128(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     using namespace fq8p2h128;
-    int const nbm = cute::ceil_div(params.seqlen_q, kBM);
-    int const nbn = cute::ceil_div(params.seqlen_k, kBK);
+    int const nbm = QueryBanded ? params.query_band.count : cute::ceil_div(params.seqlen_q, kBM);
+    int const nbn = QueryBanded ? params.query_band.key_tiles : cute::ceil_div(params.seqlen_k, kBK);
     int const bh = params.b * params.h;
     ShapeA shape_a = make_shape(Int<kBM>{}, Int<kBK>{}, nbn, nbm, bh);
     StrideA stride_a = make_stride(Int<kBK>{}, _1{}, int64_t(kBM) * kBK,
@@ -480,8 +779,24 @@ void run_fq8_dq_pass2_fp11_d128(Flash_bwd_fp8_params &params, cudaStream_t strea
                 params.dq_ptr, params.dq_row_stride, params.dq_head_stride,
                 params.dq_batch_stride,
                 params.scale_softmax / 256.0f, nbm, nbn, params.h, params.h_k,
-                params.dq_acc_ptr, params.dqa_row_stride, params.dqa_head_stride, params.dq_acc_mode, params.b};
-    auto* kernel = &fq8p2h128::fq8_dq_pass2_kernel_hd128<Is_causal>;
+                params.dq_acc_ptr, params.dqa_row_stride, params.dqa_head_stride, params.dq_acc_mode, params.b,
+                params.query_band.begin, params.query_band.key_begin, params.seqlen_q / kBM, params.seqlen_k / kBK,
+                params.query_band.dq_unscaled, params.query_band.dq_psi_max};
+    if constexpr (!Is_causal && QueryBanded && TwoAxis) {
+        bool const measured_rows = (params.seqlen_q == 131072 && params.seqlen_k == 262144) ||
+                                   (params.seqlen_q == 262144 && params.seqlen_k == 524288);
+        bool const short_query = measured_rows && params.h == 3 && params.h_k == 1 && params.b == 1;
+        if (short_query && !params.qt_ptr && !params.dq_acc_ptr && !params.kv_psi_only
+                && !params.cu_seqlens_q && !params.cu_seqlens_k && !params.seqused_q && !params.seqused_k) {
+            auto* selected = &fq8p2h128::fq8_dq_pass2_split_output_three_resident_hd128;
+            constexpr int shared_bytes = sizeof(SplitResidentStorage);
+            CHECK_CUDA(cudaFuncSetAttribute(selected, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_bytes));
+            selected<<<dim3(nbm, bh, 1), 256, shared_bytes, stream>>>(p2);
+            CHECK_CUDA(cudaGetLastError());
+            return;
+        }
+    }
+    auto* kernel = &fq8p2h128::fq8_dq_pass2_kernel_hd128<Is_causal, QueryBanded, TwoAxis>;
     constexpr int kSmem = int(sizeof(SharedStorage));
     if (kSmem >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
@@ -490,7 +805,11 @@ void run_fq8_dq_pass2_fp11_d128(Flash_bwd_fp8_params &params, cudaStream_t strea
         fprintf(stderr, "[delta_matching pass 2 hd128] smem_size=%d grid=(%d,%d) block=128 kPromoteTiles=%d kDqPitch=%d\n",
                 kSmem, nbm, bh, kPromoteTiles, kDqPitch);
     }
-    dim3 grid(nbm, params.dq_acc_ptr != nullptr ? params.h : bh, 1);   // ## CP ring: batch loop in the CTA
+    int query_ctas = nbm;
+    if constexpr (TwoAxis && Is_causal) {
+        query_ctas -= std::max(0, 2 * params.query_band.key_begin - params.query_band.begin);
+    }
+    dim3 grid(query_ctas, params.dq_acc_ptr != nullptr ? params.h : bh, 1);
     kernel<<<grid, 128, kSmem, stream>>>(p2);
     { cudaError_t e_ = cudaGetLastError(); if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching pass 2 hd128] launch: %s\n", cudaGetErrorString(e_)); exit(1); } }
 }

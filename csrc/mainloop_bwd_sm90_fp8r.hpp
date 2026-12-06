@@ -50,6 +50,7 @@
 #include "named_barrier.hpp"
 #include "seqlen.h"
 #include "block.h"
+#include "flash_bwd_fp8_params.h"
 #include "mask.h"
 #include "softmax.h"
 #include "utils.h"
@@ -102,7 +103,8 @@ namespace flash {
 
 using namespace cute;
 
-template <int Stages, int Stages_dO, int Stages_dOt, bool Is_causal_>
+template <int Stages, int Stages_dO, int Stages_dOt, bool Is_causal_, bool QueryBanded_ = false, bool TwoAxis_ = false,
+          bool ProducerStats_ = false>
 struct CollectiveMainloopBwdSm90Fp8R {
     using Element = cutlass::float_e4m3_t;
     // ## bf16-dP: SageBwd's single exemption. dP = dO V^T is computed in bf16 from the RAW
@@ -134,6 +136,13 @@ struct CollectiveMainloopBwdSm90Fp8R {
     static constexpr int kStages_dOt = Stages_dOt;
     static_assert(kStages >= kStages_dO, "pass 1: the dO pipeline cannot be deeper than the Q pipeline");
     static constexpr bool Is_causal = Is_causal_;
+    static constexpr bool QueryBanded = QueryBanded_;
+    static constexpr bool TwoAxis = TwoAxis_;
+    static_assert(!TwoAxis || QueryBanded);
+    static constexpr bool ProducerStats = ProducerStats_;
+    static constexpr bool AlignedClamp = false;
+    static constexpr bool SplitDOt = false;
+    static_assert(!ProducerStats || (TwoAxis && !Is_causal && kStages == 2 && kStages_dO == 1));
     static constexpr bool Is_local = false;
     static constexpr bool Has_softcap = false;
     static constexpr bool Varlen = false;
@@ -343,6 +352,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
         bool const kv_psi_only;
+        Fp8BwdQueryBand const query_band;
     };
 
     struct Params {
@@ -384,6 +394,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
         bool const kv_psi_only;
+        Fp8BwdQueryBand const query_band;
     };
 
     static Params
@@ -416,7 +427,14 @@ struct CollectiveMainloopBwdSm90Fp8R {
                 args.softmax_scale, args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 args.num_batch, args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 tma_store_dS8, args.ptr_psi, args.nbm, args.nbn,
-                args.ptr_dbg_rows, args.ptr_dbg_rowsabs, args.ptr_dbg_cks, args.kv_psi_only};
+                args.ptr_dbg_rows, args.ptr_dbg_rowsabs, args.ptr_dbg_cks, args.kv_psi_only, args.query_band};
+    }
+
+    CUTLASS_DEVICE static bool final_query_band(Params const& params) {
+        if constexpr (QueryBanded) {
+            return (params.query_band.begin + params.query_band.count) * kBlockM == get<0>(params.shape_Q);
+        }
+        return true;
     }
 
     CUTLASS_DEVICE
@@ -431,7 +449,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
     }
 
     // Producer (the M17 GT issue order per m-block: dO(m), dOt(m), Q(m+1), Qt(m+1); K / V one-shot on barrier_KV).
-    template <typename SchedulerPrefetch, typename SharedStorage>
+    template <bool SeparateDOt = false, typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
     load_gt(Params const& params,
             MainloopPipeline pipeline_q, MainloopPipeline_dO pipeline_do,
@@ -445,7 +463,11 @@ struct CollectiveMainloopBwdSm90Fp8R {
                                  params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k};
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
-        if constexpr (Is_causal) {
+        if constexpr (QueryBanded) {
+            m_block_min = max(m_block_min, params.query_band.begin);
+            m_block_max = min(m_block_max, params.query_band.begin + params.query_band.count);
+        }
+        if constexpr (Is_causal || QueryBanded) {
             if (m_block_max <= m_block_min) { scheduler_prefetch(); return; }
         }
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
@@ -500,12 +522,14 @@ struct CollectiveMainloopBwdSm90Fp8R {
         uint16_t const mcast_mask_qdo = 0;
 
         int m_block = m_block_min;
-        int lane_predicate = cute::elect_one_sync();
+        int lane_predicate = SeparateDOt ? threadIdx.x == 0 : cute::elect_one_sync();
         if (lane_predicate) {
             pipeline_q.producer_acquire(smem_pipe_write);
             copy(params.tma_load_Q.with(*pipeline_q.producer_get_barrier(smem_pipe_write), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
                  tQgQ(_, m_block), tQsQ(_, smem_pipe_write.index()));
-            copy(bulk_copy.with(*pipeline_q.producer_get_barrier(smem_pipe_write)), gLSE(_, m_block), sLSE(_, smem_pipe_write.index()));
+            if constexpr (!ProducerStats) {
+                copy(bulk_copy.with(*pipeline_q.producer_get_barrier(smem_pipe_write)), gLSE(_, m_block), sLSE(_, smem_pipe_write.index()));
+            }
             pipeline_qt.producer_acquire(smem_pipe_write_qt);
             copy(params.tma_load_Qt.with(*pipeline_qt.producer_get_barrier(smem_pipe_write_qt), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
                  tQtgQt(_, m_block), tQtsQt(_, smem_pipe_write_qt.index()));
@@ -520,17 +544,23 @@ struct CollectiveMainloopBwdSm90Fp8R {
                 pipeline_do.producer_acquire(smem_pipe_write_do_cur);
                 copy(params.tma_load_dO.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
                      tdOgdO(_, m_block), tdOsdO(_, smem_pipe_write_do_cur.index()));
-                copy(bulk_copy.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur)), gdPsum(_, m_block), sdPsum(_, smem_pipe_write_do_cur.index()));
+                if constexpr (!ProducerStats) {
+                    copy(bulk_copy.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur)), gdPsum(_, m_block), sdPsum(_, smem_pipe_write_do_cur.index()));
+                }
                 if constexpr (!Q_dO_same_stages) { ++smem_pipe_write_do; }
-                pipeline_dot.producer_acquire(smem_pipe_write_dot);
-                copy(params.tma_load_dOt.with(*pipeline_dot.producer_get_barrier(smem_pipe_write_dot), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
-                     tdOtgdOt(_, m_block), tdOtsdOt(_, smem_pipe_write_dot.index()));
-                ++smem_pipe_write_dot;
+                if constexpr (!SeparateDOt) {
+                    pipeline_dot.producer_acquire(smem_pipe_write_dot);
+                    copy(params.tma_load_dOt.with(*pipeline_dot.producer_get_barrier(smem_pipe_write_dot), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
+                         tdOtgdOt(_, m_block), tdOtsdOt(_, smem_pipe_write_dot.index()));
+                    ++smem_pipe_write_dot;
+                }
                 ++smem_pipe_write;
                 pipeline_q.producer_acquire(smem_pipe_write);
                 copy(params.tma_load_Q.with(*pipeline_q.producer_get_barrier(smem_pipe_write), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
                      tQgQ(_, m_block + 1), tQsQ(_, smem_pipe_write.index()));
-                copy(bulk_copy.with(*pipeline_q.producer_get_barrier(smem_pipe_write)), gLSE(_, m_block + 1), sLSE(_, smem_pipe_write.index()));
+                if constexpr (!ProducerStats) {
+                    copy(bulk_copy.with(*pipeline_q.producer_get_barrier(smem_pipe_write)), gLSE(_, m_block + 1), sLSE(_, smem_pipe_write.index()));
+                }
                 ++smem_pipe_write_qt;
                 pipeline_qt.producer_acquire(smem_pipe_write_qt);
                 copy(params.tma_load_Qt.with(*pipeline_qt.producer_get_barrier(smem_pipe_write_qt), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
@@ -543,34 +573,130 @@ struct CollectiveMainloopBwdSm90Fp8R {
             pipeline_do.producer_acquire(smem_pipe_write_do_cur);
             copy(params.tma_load_dO.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
                  tdOgdO(_, m_block), tdOsdO(_, smem_pipe_write_do_cur.index()));
-            copy(bulk_copy.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur)), gdPsum(_, m_block), sdPsum(_, smem_pipe_write_do_cur.index()));
+            if constexpr (!ProducerStats) {
+                copy(bulk_copy.with(*pipeline_do.producer_get_barrier(smem_pipe_write_do_cur)), gdPsum(_, m_block), sdPsum(_, smem_pipe_write_do_cur.index()));
+            }
             if constexpr (!Q_dO_same_stages) { ++smem_pipe_write_do; }
-            pipeline_dot.producer_acquire(smem_pipe_write_dot);
-            copy(params.tma_load_dOt.with(*pipeline_dot.producer_get_barrier(smem_pipe_write_dot), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
-                 tdOtgdOt(_, m_block), tdOtsdOt(_, smem_pipe_write_dot.index()));
-            ++smem_pipe_write_dot;
+            if constexpr (!SeparateDOt) {
+                pipeline_dot.producer_acquire(smem_pipe_write_dot);
+                copy(params.tma_load_dOt.with(*pipeline_dot.producer_get_barrier(smem_pipe_write_dot), mcast_mask_qdo, TMA::CacheHintSm90::EVICT_LAST),
+                     tdOtgdOt(_, m_block), tdOtsdOt(_, smem_pipe_write_dot.index()));
+                ++smem_pipe_write_dot;
+            }
             ++smem_pipe_write;
             ++smem_pipe_write_qt;
         }
         if constexpr (Q_dO_same_stages) { smem_pipe_write_do = smem_pipe_write; }
     }
 
+    template <typename SharedStorage>
+    CUTLASS_DEVICE void load_dot(Params const& params, MainloopPipelineDOt pipeline_dot,
+                                SharedStorage& shared_storage,
+                                cute::tuple<int32_t, int32_t, int32_t> block_coord) {
+        static_assert(ProducerStats && TwoAxis && !Is_causal && kStages_dOt == 1);
+        auto [n_block, bidh, bidb] = block_coord;
+        SeqlenInfo_t seqlen_info{bidb, get<0>(params.shape_Q), size<0>(params.shape_K),
+                                 params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k};
+        auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
+            seqlen_info, n_block, bidb, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
+        if constexpr (QueryBanded) {
+            m_block_min = max(m_block_min, params.query_band.begin);
+            m_block_max = min(m_block_max, params.query_band.begin + params.query_band.count);
+        }
+        if constexpr (Is_causal || QueryBanded) {
+            if (m_block_max <= m_block_min) { return; }
+        }
+        Tensor sdOt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dot.data()), SmemLayoutdOt{});
+        auto shape_dOt = make_shape(get<1>(params.shape_dO), get<0>(params.shape_dO),
+                                   get<2>(params.shape_dO), get<3>(params.shape_dO));
+        Tensor mdOt = params.tma_load_dOt.get_tma_tensor(shape_dOt)(_, _, bidh, bidb);
+        Tensor gdOt = local_tile(mdOt, make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));
+        auto block_tma_dOt = params.tma_load_dOt.get_slice(_0{});
+        Tensor tdOtgdOt = group_modes<0, 3>(block_tma_dOt.partition_S(gdOt));
+        Tensor tdOtsdOt = group_modes<0, 3>(block_tma_dOt.partition_D(sdOt));
+
+        if (threadIdx.x % cutlass::NumThreadsPerWarp == 0) {
+            auto write_dot = cutlass::make_producer_start_state<MainloopPipelineDOt>();
+            #pragma unroll 1
+            for (int m = m_block_min; m < m_block_max; ++m) {
+                pipeline_dot.producer_acquire(write_dot);
+                copy(params.tma_load_dOt.with(*pipeline_dot.producer_get_barrier(write_dot), 0,
+                                            TMA::CacheHintSm90::EVICT_LAST),
+                     tdOtgdOt(_, m), tdOtsdOt(_, write_dot.index()));
+                ++write_dot;
+            }
+            pipeline_dot.producer_tail(write_dot);
+        }
+    }
+
+    template <typename SharedStorage>
+    CUTLASS_DEVICE void load_stats(Params const& params,
+                                   MainloopPipeline pipeline_q, MainloopPipeline_dO pipeline_do,
+                                   SharedStorage& shared_storage,
+                                   cute::tuple<int32_t, int32_t, int32_t> block_coord) {
+        static_assert(ProducerStats && !Varlen);
+        auto const [n_block, bidh, bidb] = block_coord;
+        int const lane = threadIdx.x % cutlass::NumThreadsPerWarp;
+        int const key_head = bidb * get<2>(params.shape_K) + params.qhead_per_khead_divmod.divide(bidh);
+        auto const* key_scale = params.ptr_k8s + key_head * params.nblk_k + 2 * n_block;
+        float const scale0 = key_scale[0];
+        float const scale1 = key_scale[1];
+        auto const raw_lse = make_tensor(make_gmem_ptr(params.ptr_LSE_log2),
+                                         params.shape_LSE, params.stride_LSE_log2)(_, bidh, bidb);
+        auto const raw_delta = make_tensor(make_gmem_ptr(params.ptr_dPsum),
+                                           params.shape_LSE, params.stride_dPsum)(_, bidh, bidb);
+        auto* shared_lse = shared_storage.tensors.mainloop.smem_lse.data();
+        auto* shared_delta = shared_storage.tensors.mainloop.smem_dpsum.data();
+        auto query_stage = cutlass::make_producer_start_state<MainloopPipeline>();
+        auto dout_stage = cutlass::make_producer_start_state<MainloopPipeline_dO>();
+        int const first_tile = params.query_band.begin;
+        int const last_tile = first_tile + params.query_band.count;
+        for (int tile = first_tile; tile < last_tile; ++tile) {
+            int const first_row = tile * kBlockM + lane;
+            // Warp 1 has is_leader=false. Acquire waits for EMPTY without
+            // consuming warp 0's FULL arrival or declaring TMA bytes.
+            if (lane == 0) { pipeline_q.producer_acquire(query_stage); }
+            __syncwarp();
+            auto* lse_slot = shared_lse + query_stage.index() * kBlockM;
+            lse_slot[lane] = __fmaf_rn(raw_lse(first_row), float(M_LOG2E), -8.0f);
+            lse_slot[lane + 32] = __fmaf_rn(raw_lse(first_row + 32), float(M_LOG2E), -8.0f);
+            __syncwarp();
+            if (lane == 0) { cutlass::arch::ClusterBarrier::arrive(pipeline_q.producer_get_barrier(query_stage)); }
+
+            if (lane == 0) { pipeline_do.producer_acquire(dout_stage); }
+            __syncwarp();
+            float const delta0 = raw_delta(first_row);
+            float const delta1 = raw_delta(first_row + 32);
+            // The one-slot dO pipeline reuses both existing dPsum planes.
+            // Plane 0 belongs to the first 64 keys and plane 1 to the second.
+            shared_delta[lane] = __fmul_rn(delta0, scale0);
+            shared_delta[lane + 32] = __fmul_rn(delta1, scale0);
+            shared_delta[kBlockM + lane] = __fmul_rn(delta0, scale1);
+            shared_delta[kBlockM + lane + 32] = __fmul_rn(delta1, scale1);
+            __syncwarp();
+            if (lane == 0) { cutlass::arch::ClusterBarrier::arrive(pipeline_do.producer_get_barrier(dout_stage)); }
+            ++query_stage;
+            ++dout_stage;
+        }
+    }
+
+    template <bool SeparateDOt = false>
     CUTLASS_DEVICE void
     load_tail_gt(MainloopPipeline pipeline_q, MainloopPipeline_dO pipeline_do,
                  MainloopPipelineQt pipeline_qt, MainloopPipelineDOt pipeline_dot,
                  PipelineState& smem_pipe_write, PipelineState_dO& smem_pipe_write_do,
                  PipelineStateQt& smem_pipe_write_qt, PipelineStateDOt& smem_pipe_write_dot) {
-        if (cute::elect_one_sync()) {
+        if (SeparateDOt ? threadIdx.x == 0 : bool(cute::elect_one_sync())) {
             pipeline_q.producer_tail(smem_pipe_write);
             pipeline_do.producer_tail(smem_pipe_write_do);
             pipeline_qt.producer_tail(smem_pipe_write_qt);
-            pipeline_dot.producer_tail(smem_pipe_write_dot);
+            if constexpr (!SeparateDOt) { pipeline_dot.producer_tail(smem_pipe_write_dot); }
         }
     }
 
     CUTLASS_DEVICE void mma_init() {}
 
-    template <typename SharedStorage, typename FrgTensordKV>
+    template <bool RemoveInactiveClamp = false, typename SharedStorage, typename FrgTensordKV>
     CUTLASS_DEVICE bool
     mma(Params const& params,
         MainloopPipeline pipeline_q, MainloopPipeline_dO pipeline_do,
@@ -588,7 +714,15 @@ struct CollectiveMainloopBwdSm90Fp8R {
                                  params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k};
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
-        if constexpr (Is_causal) {
+        bool resume_band = false;
+        int m_band_begin = 0;
+        if constexpr (QueryBanded) {
+            m_band_begin = params.query_band.begin;
+            resume_band = m_block_min < m_band_begin;
+            m_block_min = max(m_block_min, m_band_begin);
+            m_block_max = min(m_block_max, m_band_begin + params.query_band.count);
+        }
+        if constexpr (Is_causal || QueryBanded) {
             if (m_block_max <= m_block_min) { return false; }
         }
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
@@ -644,8 +778,10 @@ struct CollectiveMainloopBwdSm90Fp8R {
         clear(tdVrdV);
         static_assert(decltype(size(tdVrdV))::value == 64 && decltype(size(tdKrdK))::value == 64, "P1-R: 64-value dKV fragments per thread");
         float* const fq8_smem_dv = shared_storage.tensors.mainloop.smem_dvacc.data() + thread_idx;   // slot(i) = i * NumMmaThreads + thread
-        #pragma unroll
-        for (int i = 0; i < size(tdVrdV); ++i) { fq8_smem_dv[i * NumMmaThreads] = 0.0f; }
+        if (!resume_band) {
+            #pragma unroll
+            for (int i = 0; i < size(tdVrdV); ++i) { fq8_smem_dv[i * NumMmaThreads] = 0.0f; }
+        }
 
         cutlass::ConsumerToken barrier_token = static_cast<cutlass::BarrierStatus>(shared_storage.pipelines.barrier_KV.try_wait(work_idx % 2));
         if (barrier_token == cutlass::BarrierStatus::WaitAgain) { shared_storage.pipelines.barrier_KV.wait(work_idx % 2); }
@@ -667,6 +803,26 @@ struct CollectiveMainloopBwdSm90Fp8R {
         static constexpr float kFq8MoInv = 1.0f / 256.0f;
         constexpr int kFq8PromoteTiles = 32;   // the 2048-row dV promote window
         auto fq8_clamp_ratio = [](float r) { return fminf(fmaxf(r, 1e-8f), 1e8f); };
+        int64_t carry_tile = 0;
+        int64_t carry_lane = 0;
+        int const scratch_key = n_block - (TwoAxis ? params.query_band.key_begin : 0);
+        if constexpr (QueryBanded) {
+            int const carry_keys = TwoAxis ? params.query_band.key_tiles : seqlen_k / kBlockN;
+            carry_tile = int64_t(fq8_bh) * carry_keys + scratch_key;
+            carry_lane = carry_tile * kDvOverlayFloats + thread_idx;
+        }
+        if constexpr (QueryBanded) {
+            if (resume_band) {
+                #pragma unroll
+                for (int i = 0; i < size(tdVrdV); ++i) {
+                    int const slot = i * NumMmaThreads;
+                    tdKrdK(i) = params.query_band.dk[carry_lane + slot];
+                    fq8_smem_dv[slot] = params.query_band.dv[carry_lane + slot];
+                }
+                fq8_g_max = params.query_band.dk_max[carry_tile * NumMmaWarpGroups + warp_group_idx];
+                fq8_f_prev = kFq8MoInv * fq8_do8s_base[fq8_qblk(m_block_min - 1)];
+            }
+        }
 
         // The dS' natural transpose bookkeeping (per lane, per CTA): lane holds key pair ip = lane / 4 of its warp's 16
         // keys; the two source lanes hold keys 2 ip (srcA) and 2 ip + 1 (srcB) in slot h = ip / 4.
@@ -698,7 +854,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         // The WG's box store of tile m (buffer m & 1 under DSDEFER; the single buffer otherwise), issued by the elected thread.
         auto fq8_issue_ds_store = [&](int m) {
             if (params.kv_psi_only) { return; }
-            Tensor gdS8 = mdS8(_, _, n_block, m, fq8_bh);
+            Tensor gdS8 = mdS8(_, _, scratch_key, m - m_band_begin, fq8_bh);
             Tensor gdS8h = local_tile(gdS8, Shape<Int<kBlockM>, Int<kDsHalfN>>{}, make_coord(_0{}, warp_group_idx));
             Tensor tdS8g = blk_tma_dS8.partition_D(gdS8h);
             if (FA3FP11_P1R_DSDEFER && (m & 1)) { cute::copy(params.tma_store_dS8, tdS8s1, tdS8g); }
@@ -711,7 +867,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         int const fq8_m_first = m_block;
         auto fq8_issue_ds_cta = [&](int m) {
             if (params.kv_psi_only) { return; }
-            Tensor gdS8 = mdS8(_, _, n_block, m, fq8_bh);
+            Tensor gdS8 = mdS8(_, _, scratch_key, m - m_band_begin, fq8_bh);
             {   // this warpgroup's half only
                 int const w = warp_group_idx;
                 Tensor sbuf = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data() + (w * 2 + (m & 1)) * kDsHalfElems), SmemLayoutDS{});
@@ -720,6 +876,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
             }
             cute::tma_store_arrive();
         };
+        static_assert(!RemoveInactiveClamp || (!Is_causal && TwoAxis && !Varlen && !Is_local));
         auto bwd_step = [&](int m_block, auto mask_fn, auto stage_c, auto expbx_c) {
             constexpr int kSt = decltype(stage_c)::value;   // compile-time Q / Qt stage under UNROLL2 (-1 = runtime)
             // The unmasked loop (m_block >= fq8_mask_m_end) never holds a tile pass 0 masks.
@@ -787,11 +944,16 @@ struct CollectiveMainloopBwdSm90Fp8R {
             for (int mi = 0; mi < size<0>(scores); ++mi) {
                 // Pass 0's exp line: exp2(fma(s, dsc, -b)), b = fma(lse, log2e, -8), on the tiles pass 0 does not mask;
                 // exp2(min(fma(s, dsc, -fl(lse log2e)) + 8, 12)) on the ones it masks.
-                float const lse_scaled = (kExpbx || !fq8_x64_orig) ? __fmaf_rn(tLSEsLSE(mi, stage_q), float(M_LOG2E), -kFq8MoE)
-                                                                   : __fmul_rn(tLSEsLSE(mi, stage_q), float(M_LOG2E));
+                float const lse_scaled = [&] {
+                    if constexpr (ProducerStats) { return tLSEsLSE(mi, stage_q); }
+                    else {
+                        return (RemoveInactiveClamp || kExpbx || !fq8_x64_orig) ? __fmaf_rn(tLSEsLSE(mi, stage_q), float(M_LOG2E), -kFq8MoE)
+                                                         : __fmul_rn(tLSEsLSE(mi, stage_q), float(M_LOG2E));
+                    }
+                }();
                 #pragma unroll
                 for (int ni = 0; ni < size<1>(scores); ++ni) {
-                    if constexpr (kExpbx) {
+                    if constexpr (RemoveInactiveClamp || kExpbx) {
                         scores(mi, ni) = exp2f(__fmaf_rn(scores(mi, ni), fq8_s_descale_log2, -lse_scaled));
                     } else {   // masked loop (rare): per-WG runtime choice
                         float const y = __fmaf_rn(scores(mi, ni), fq8_s_descale_log2, -lse_scaled);
@@ -866,7 +1028,10 @@ struct CollectiveMainloopBwdSm90Fp8R {
 #endif
             #pragma unroll
             for (int mi = 0; mi < size<0>(dS); ++mi) {
-                float const dP_sum_cur_f = tLSEsdPsum(mi, stage_do) * fq8_k8s_wg;
+                float const dP_sum_cur_f = [&] {
+                    if constexpr (ProducerStats) { return tLSEsdPsum(mi, warp_group_idx); }
+                    else { return tLSEsdPsum(mi, stage_do) * fq8_k8s_wg; }
+                }();
                 #pragma unroll
                 for (int ni = 0; ni < size<1>(dS); ++ni) {
                     // dS' = 2^8 * P * (dP_true - delta) * k8s_wg (the k8s fold; P1-A's line, verbatim).
@@ -906,7 +1071,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
             float const fq8_psi = fmaxf(fq8_psi_raw, fq8_g_max * (256.0f * 1e-8f) / fq8_q8sc);
             float const fq8_psi_inv = fq8_tile_zero ? 0.0f : 1.0f / fq8_psi;
             if (thread_idx == 0) {
-                params.ptr_psi[(int64_t(fq8_bh) * params.nbm + m_block) * params.nbn + n_block] = fq8_tile_zero ? 0.0f : fq8_psi;
+                params.ptr_psi[(int64_t(fq8_bh) * params.nbm + (m_block - m_band_begin)) * params.nbn + scratch_key] = fq8_tile_zero ? 0.0f : fq8_psi;
             }
             // dS' codes = e4m3(dS / psi) as the RS A operand of dK.
             #pragma unroll
@@ -997,7 +1162,12 @@ struct CollectiveMainloopBwdSm90Fp8R {
         int const fq8_mask_m_end = ((n_block + 1) * kbn_ > seqlen_k) ? INT32_MAX
                                    : ((n_block + 1) * kbn_ - (seqlen_k - seqlen_q) + kbm_ - 1) / kbm_;
         CUTLASS_PRAGMA_NO_UNROLL
-        for (; m_block < m_block_max && m_block < fq8_mask_m_end; ++m_block) { bwd_step(m_block, mask_fn, Int<-1>{}, cute::false_type{}); }
+        for (; m_block < m_block_max && m_block < fq8_mask_m_end; ++m_block) {
+            // Complete noncausal rectangles leave the original mask and exponent clamp inactive.
+            // Keep the false exponent-region tag for its original FLT_MIN score-scale floor.
+            if constexpr (RemoveInactiveClamp) { bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::false_type{}); }
+            else { bwd_step(m_block, mask_fn, Int<-1>{}, cute::false_type{}); }
+        }
         CUTLASS_PRAGMA_NO_UNROLL
         for (; m_block < m_block_max; ++m_block) { bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::true_type{}); }
 
@@ -1006,6 +1176,22 @@ struct CollectiveMainloopBwdSm90Fp8R {
         if (wg_thread == 0) { fq8_issue_ds_cta(m_block_max - 1); }
         // Drain the last dS' box store (non-issuing threads return immediately).
         cute::tma_store_wait<0>();
+        if constexpr (QueryBanded) {
+            if (!final_query_band(params)) {
+                #pragma unroll
+                for (int i = 0; i < size(tdVrdV); ++i) {
+                    int const slot = i * NumMmaThreads;
+                    params.query_band.dk[carry_lane + slot] = tdKrdK(i);
+                    params.query_band.dv[carry_lane + slot] = fq8_smem_dv[slot];
+                }
+                if (wg_thread == 0) {
+                    params.query_band.dk_max[carry_tile * NumMmaWarpGroups + warp_group_idx] = fq8_g_max;
+                }
+                if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }
+                ++work_idx;
+                return true;
+            }
+        }
         // Exit: the k8s unfold of dK (this WG's keys are one scale group) and the dV read-back from the overlay.
         float const fq8_ik = params.softmax_scale / fq8_k8s_wg;
         #pragma unroll
@@ -1016,6 +1202,18 @@ struct CollectiveMainloopBwdSm90Fp8R {
         ++work_idx;
         return true;
     }
+};
+
+template <class Base>
+struct CollectiveMainloopBwdSm90Fp8RDotLoader : Base {
+    static constexpr bool SplitDOt = true;
+    static_assert(Base::ProducerStats && Base::TwoAxis && !Base::Is_causal);
+};
+
+template <class Base>
+struct CollectiveMainloopBwdSm90Fp8RAlignedClamp : Base {
+    static constexpr bool AlignedClamp = true;
+    static_assert(Base::TwoAxis && !Base::Is_causal);
 };
 
 }  // namespace flash
