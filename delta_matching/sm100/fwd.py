@@ -29,13 +29,20 @@ FORCE = dict(use_2cta_instrs=False, pack_gqa=False, use_s_ping_pong=False, num_s
 _CACHES = {}
 
 
-def _cache():
-    """One compile cache per DM_FWD_OPTS string (so several variants can run in one process)."""
+class _DMForwardWithMaxLogit(DMForwardSm100):
+    dm_return_max_logit = True
+
+
+def _cache(return_max_logit=False):
+    """Keep the auxiliary-output kernel ABI separate from ordinary forward."""
     opts = _env("DM_FWD_OPTS", "")
-    mk = (opts, compile_env())   # memo keyed on every compile-time input, not only the opts
+    mk = (opts, compile_env(), return_max_logit)
     if mk not in _CACHES:
         if cache_utils.CUTE_DSL_CACHE_ENABLED:
-            _CACHES[mk] = cache_utils.JITPersistentCache(cache_utils.get_cache_path() / "dm_sm100" / fingerprint(opts) / "fwd")
+            name = "fwd_max_logit" if return_max_logit else "fwd"
+            _CACHES[mk] = cache_utils.JITPersistentCache(
+                cache_utils.get_cache_path() / "dm_sm100" / fingerprint(opts) / name
+            )
         else:
             _CACHES[mk] = cache_utils.JITCache()
     return _CACHES[mk]
@@ -44,12 +51,12 @@ def _cache():
 _SEL_MEMO = {}   # host-overhead cut: memoized config selection (pure function of FA4's inputs + our overrides)
 
 
-def _select(orig_select, over):
+def _select(orig_select, over, *, return_max_logit=False):
     ok = tuple(sorted((k, repr(v)) for k, v in over.items()))
 
     def select(inputs):
         try:
-            mk = (inputs, ok)
+            mk = (inputs, ok, return_max_logit)
             hit = _SEL_MEMO.get(mk)
         except TypeError:
             mk, hit = None, None
@@ -63,6 +70,8 @@ def _select(orig_select, over):
     def _select_impl(inputs):
         cfg = orig_select(inputs)
         cfg = dataclasses.replace(cfg, **{k: v for k, v in over.items() if hasattr(cfg, k) and k != "kv_stage"})
+        if return_max_logit and cfg.use_swapab:
+            raise ValueError("return_max_logit does not support the SwapAB backend")
         overlap, kv_stage = fa_config.select_sm100_smem_layout(
             inputs, tile_m=cfg.tile_m, tile_n=cfg.tile_n, q_stage=cfg.q_stage, num_splits=cfg.num_splits,
             use_2cta_instrs=cfg.use_2cta_instrs, is_static_persistent=cfg.is_static_persistent,
@@ -88,9 +97,25 @@ def pack_kv_scales(ks, vs):
     return torch.stack([_ue8m0_words(ks), _ue8m0_words(vs)], dim=-1).flatten(-2).contiguous()
 
 
-def dm_fwd(q8, qs, k8, ks, v8, vs, causal: bool, config_override: dict | None = None):
+def dm_fwd(q8, qs, k8, ks, v8, vs, causal: bool, config_override: dict | None = None, *,
+           return_max_logit: bool = False):
     """q8 (B,N,H,D) e4m3 (sm baked), k8/v8 (B,N,Hk,D) e4m3; qs (B,H,N/32), ks/vs (B,Hk,N/32) fp32 powers of 2.
-    Returns O (B,N,H,D) bf16, LSE (B,H,N) fp32 natural log."""
+    Returns O (B,N,H,D) bf16 and LSE (B,H,N) fp32 natural log.
+
+    With return_max_logit, also return the unrounded maximum scaled score per
+    query row in natural log units, as fp32 (B,H,N). Fully masked rows have a
+    maximum of -inf. This option requires the nonempty dense D128 sliced Q2 path.
+    """
+    max_logit = None
+    if return_max_logit:
+        operands = (q8, k8, v8)
+        if any(t.ndim != 4 or t.shape[-1] != 128 or t.numel() == 0 for t in operands):
+            raise ValueError("return_max_logit requires nonempty dense D128 inputs")
+        if (any(not t.is_cuda or t.device != q8.device or t.dtype != torch.float8_e4m3fn for t in operands)
+                or fi._get_device_arch() // 10 not in (10, 11)):
+            raise ValueError("return_max_logit requires E4M3 inputs on the same SM100/SM110 device")
+        batch, rows, heads, _ = q8.shape
+        max_logit = torch.empty((batch, heads, rows), device=q8.device, dtype=torch.float32)
     over = dict(FORCE)
     if "2cta=1" in _env("DM_FWD_OPTS", ""):
         over.pop("use_2cta_instrs")          # let FA4's config pick 2-CTA (non-causal hd128)
@@ -106,16 +131,17 @@ def dm_fwd(q8, qs, k8, ks, v8, vs, causal: bool, config_override: dict | None = 
         qsc, ksc, vsc = qs.contiguous(), (ks if ks.dtype == torch.int32 else pack_kv_scales(ks, vs)), None
     else:
         qsc, ksc, vsc = qs.contiguous(), ks.contiguous(), vs.contiguous()
+    if max_logit is not None:
+        out, lse = _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over, max_logit=max_logit)
+        return out, lse, max_logit
     fopts = _env("DM_FWD_OPTS", "")
     return launch_cache_sm100.call("fwd", dict(q8=q8, k8=k8, v8=v8, qsc=qsc, ksc=ksc, vsc=vsc),
                          (bool(causal), fopts, repr(sorted(over.items())), compile_env()),
                          lambda: _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over))
 
 
-def _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over):
+def _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over, *, max_logit=None):
     ids = {id(qsc), id(ksc), id(vsc)} - {id(None)}
-    orig = (fi.FlashAttentionForwardSm100, fi._validate_tensor, fi._flash_attn_fwd.compile_cache, fi.select_fwd_config,
-            fi.to_cute_tensor)
 
     def validate(t, name, *a, **k):
         if name.endswith("_descale"):
@@ -128,21 +154,25 @@ def _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over):
         return orig[4](t, *a, **k)
 
     from flash_attn.cute import utils as _fu
-    _emu0 = _fu.ex2_emulation_2
     with _LOCK:
+        orig = (fi.FlashAttentionForwardSm100, fi._validate_tensor, fi._flash_attn_fwd.compile_cache,
+                fi.select_fwd_config, fi.to_cute_tensor)
+        _emu0 = _fu.ex2_emulation_2
+        return_max_logit = max_logit is not None
         if "poly6" in _env("DM_FWD_OPTS", "").split(","):
             # poly6: the FA4 ex2-emulation slots (ex2_emu_freq / ex2_emu_start_frg) use the degree-6 polynomial
             # (ex2_poly6_2: at least as accurate as ex2.approx.ftz on every element metric) - trace-time only
             _fu.ex2_emulation_2 = lambda x, y, **kw: ex2_poly6_2(x, y)
-        fi.FlashAttentionForwardSm100 = DMForwardSm100
+        fi.FlashAttentionForwardSm100 = _DMForwardWithMaxLogit if return_max_logit else DMForwardSm100
         fi._validate_tensor = validate
-        fi._flash_attn_fwd.compile_cache = launch_cache_sm100.RecCache(_cache())
-        fi.select_fwd_config = _select(orig[3], over)
+        fi._flash_attn_fwd.compile_cache = launch_cache_sm100.RecCache(_cache(return_max_logit))
+        fi.select_fwd_config = _select(orig[3], over, return_max_logit=return_max_logit)
         fi.to_cute_tensor = tct
         try:
             out, lse, *_ = fi._flash_attn_fwd(
                 q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
-                q_descale=qsc, k_descale=ksc, v_descale=vsc, pack_gqa=False)
+                q_descale=qsc, k_descale=ksc, v_descale=vsc, pack_gqa=False,
+                aux_tensors=[max_logit] if return_max_logit else None)
             ret = (out, lse)
         finally:
             _fu.ex2_emulation_2 = _emu0
