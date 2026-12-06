@@ -1,8 +1,8 @@
 """Host entry of the hd256 forward, MXFP8 (sm100-mx at D=256, reference preset sm100-mx-d256; kernel dm_fwd_hd256_mx_sm100.py).
 
-dm_fwd_hd256_mx(q8, qs, k8, kvw, v8, causal) -> (O (B,N,H,256) bf16, LSE (B,H,N) fp32 natural log)
-  q8 (B,N,H,256) e4m3 (sm = 2^-4 baked), k8 / v8 (B,N,Hk,256) e4m3; qs (B,H,N/32) fp32 pow2, kvw (B,Hk,N/64) int32 packed
-  UE8M0 K/V words (quant.quant_qkv2(q, k, v, 256**-0.5)). N % 128 == 0.
+dm_fwd_hd256_mx(q8, qs, k8, kvw, v8, causal) -> (O (B,Nq,H,256) bf16, LSE (B,H,Nq) fp32 natural log)
+  q8 (B,Nq,H,256) e4m3 (sm = 2^-4 baked), k8 / v8 (B,Nk,Hk,256) e4m3; qs (B,H,Nq/32) fp32 pow2,
+  kvw (B,Hk,Nk/64) int32 packed UE8M0 K/V words. Both lengths are 128-aligned and causal calls are square.
 Compile cache: persistent (FLASH_ATTENTION_CUTE_DSL_CACHE_DIR) under fwd._fingerprint(); shapes are dynamic. Under torch
 FakeTensorMode the call only compiles (AOT, no GPU) and returns empty fakes.
 """
@@ -39,20 +39,23 @@ TRACE = {}   # DEBUG (DM_HD256_FWD_TRACE=1): "buf" = the last call's int64 event
 
 
 def dm_fwd_hd256_mx(q8, qs, k8, kvw, v8, causal: bool, kv_stage: int = 4, vs=None):
-    """q8 (B,N,H,256) e4m3 (sm baked), k8 / v8 (B,N,Hk,256) e4m3; qs (B,H,N/32) fp32 pow2 (quant.quant_qkv2).
-    kvw: (B,Hk,N/64) int32 packed UE8M0 K/V words (fwd.pack_kv_scales), or the K scales ks (B,Hk,N/32) fp32 together
-    with vs= (packed here, same words). Returns O (B,N,H,256) bf16, LSE (B,H,N) fp32 natural log."""
+    """MXFP8 forward on tile-aligned square or noncausal rectangular Q/K lengths.
+
+    kvw holds packed UE8M0 K/V words, or fp32 K scales with fp32 V scales passed as vs.
+    """
     if kvw.dtype != torch.int32:
         from .fwd import pack_kv_scales
         kvw = pack_kv_scales(kvw, vs)
-    B, N, H, D = q8.shape
-    Hk = k8.shape[2]
-    assert D == 256 and N % 128 == 0 and H % Hk == 0
+    B, Nq, H, D = q8.shape
+    Bk, Nk, Hk, Dk = k8.shape
+    assert D == Dk == 256 and B == Bk and k8.shape == v8.shape and H % Hk == 0
+    assert Nq > 0 and Nk > 0 and Nq % 128 == Nk % 128 == 0
+    assert not causal or Nq == Nk, "hd256 native causal attention requires equal Q and K lengths"
     assert q8.dtype == torch.float8_e4m3fn and k8.dtype == q8.dtype and v8.dtype == q8.dtype
-    assert qs.shape == (B, H, N // 32) and kvw.shape == (B, Hk, N // 64) and kvw.dtype == torch.int32
+    assert qs.shape == (B, H, Nq // 32) and kvw.shape == (B, Hk, Nk // 64) and kvw.dtype == torch.int32
     q8, k8, v8, qs, kvw = (t.contiguous() for t in (q8, k8, v8, qs, kvw))
-    o = torch.empty(B, N, H, D, device=q8.device, dtype=torch.bfloat16)
-    lse = torch.empty(B, H, N, device=q8.device, dtype=torch.float32)
+    o = torch.empty(B, Nq, H, D, device=q8.device, dtype=torch.bfloat16)
+    lse = torch.empty(B, H, Nq, device=q8.device, dtype=torch.float32)
     sfw = os.environ.get("DM_HD256_MX_SFWAIT", "1") != "0"      # 0 = DEBUG A/B only (pre-C0 unsafe SF overwrite order)
     pc = int(os.environ.get("DM_HD256_MX_PC", "0"))               # DEBUG positive control (0 = off)
     sfb = os.environ.get("DM_HD256_MX_SFBANK", "0") == "1"      # 1 = C5 single-S + SF banks (rejected: slower than C0); default C0
@@ -82,10 +85,10 @@ def dm_fwd_hd256_mx(q8, qs, k8, kvw, v8, causal: bool, kv_stage: int = 4, vs=Non
     dbg = None
     if trace:
         key = key + ("trace",)
-        n_m = N // 128
+        dbg_shape = (Nq // 128 * H * B, Nk // 128 + 1, 32)
         dbg = TRACE.get("buf")
-        if dbg is None or is_fake_mode() or dbg.shape != (n_m * H * B, n_m + 1, 32) or dbg.device != q8.device:
-            dbg = torch.zeros(n_m * H * B, n_m + 1, 32, device=q8.device, dtype=torch.int64)   # reused (not re-zeroed) per call
+        if dbg is None or is_fake_mode() or dbg.shape != dbg_shape or dbg.device != q8.device:
+            dbg = torch.zeros(dbg_shape, device=q8.device, dtype=torch.int64)   # reused (not re-zeroed) per call
             if not is_fake_mode():
                 TRACE["buf"] = dbg
     cache = _cache()

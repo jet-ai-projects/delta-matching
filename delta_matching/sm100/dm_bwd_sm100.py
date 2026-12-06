@@ -481,6 +481,7 @@ from flash_attn.cute.softmax import apply_score_mod_inner, apply_score_mod_bwd_i
 from flash_attn.cute.block_sparsity import BlockSparseTensors
 from flash_attn.cute.utils import AuxData
 from delta_matching.sm100.attention_math_sm100 import ex2_poly5_2, ex2_poly6_2
+from delta_matching.sm100.bwd_options import d128_options
 from delta_matching.sm100.cute_ptx_sm100 import bitcast_f32_i32, bitcast_i32_f32, clock32, clock64, f32_unary, fence_proxy_async_global, globaltimer, ld_shared_b32, poll_acquire_ge_or_trap, red_add_u64, redux_max_abs_f32, smid, st_shared_b32, tmem_st_x1, tmem_st_x4
 from delta_matching.sm100.fp8_e8m0_scale_sm100 import add_sb_clamp, inv_pow2_from_sb, pack_bytes4, pow2_exponent_byte, pow2_sb
 from delta_matching.sm100.mma_sm100 import descriptor_zero_add, gemm_ptx_bs
@@ -617,6 +618,7 @@ class DMBackwardSm100:
         Q_stage: int,
         dO_stage: int,
     ):
+        self.dm_opts = tuple(option for option in d128_options().split(",") if option)
         # Pad head_dim to a multiple of 32 (k_block_size). Must stay a multiple of 32 so
         # that the dQ accumulator reduce (dQ_reduce_ncol up to 32) tiles evenly and matches
         # both the preprocess kernel and the interface's head_dim_rounded (also mult of 32).
@@ -748,8 +750,8 @@ class DMBackwardSm100:
         self.qk_acc_dtype = Float32
 
         # Speed optimizations, does not affect correctness
-        self.shuffle_LSE = "shlse" in tuple(os.environ.get("DM_BWD_OPTS", "").split(","))
-        self.shuffle_dPsum = "shdps" in tuple(os.environ.get("DM_BWD_OPTS", "").split(","))
+        self.shuffle_LSE = "shlse" in self.dm_opts
+        self.shuffle_dPsum = "shdps" in self.dm_opts
         # Generally slower to use store dS in smem for dK, and doesn't work for 2cta
         self.use_smem_dS_for_mma_dK = False
 
@@ -770,20 +772,20 @@ class DMBackwardSm100:
         self.relay_warp_id = 14
         self.empty_warp_id = 15
         # DM cwg4: 4 compute warpgroups (16 warps, 32 query columns per thread) -> 24 warps / 768 threads
-        self.dm_cwg4 = "cwg4" in tuple(x for x in os.environ.get("DM_BWD_OPTS", "").split(",") if x)
+        self.dm_cwg4 = "cwg4" in self.dm_opts
         if self.dm_cwg4:
             self.compute_warp_ids = tuple(range(4, 20))
             self.mma_warp_id = 20
             self.load_warp_id = 21
             self.relay_warp_id = 22
             self.empty_warp_id = 23
-            regs = [int(x) for x in next((o[5:] for o in os.environ.get("DM_BWD_OPTS", "").split(",") if o.startswith("regs=")), "96/88/64").split("/")]
+            regs = [int(x) for x in next((o[5:] for o in self.dm_opts if o.startswith("regs=")), "96/88/64").split("/")]
             registers = type(registers)(reduce=regs[0], compute=regs[1], load=regs[2], mma=regs[2], empty=regs[2])
         self.dm_epi_barrier = 8 if self.dm_cwg4 else int(NamedBarrierBwdSm100.EpilogueWG1)
         # DM dsqw: a dedicated dS-quantization warpgroup (warps 16-19, TMEM lane quadrant = warp % 4) instead of
         # the reduce warps (dsq). Register split dsqr=R:C:L:H (reduce, compute, load/mma/relay, dS helper), per SMSP
         # R + 2C + max(L, empty) + H <= 512.
-        _o = tuple(x for x in os.environ.get("DM_BWD_OPTS", "").split(",") if x)
+        _o = self.dm_opts
         self.dm_dsqw = "dsqw" in _o
         # DM tlev=<bid>: per-tile event timeline (clock64) of CTA <bid> at trace[40000 + 32 * j + e] (timing only)
         self.dm_tlev = int(next((x[5:] for x in _o if x.startswith("tlev=")), "-1"))
@@ -876,8 +878,6 @@ class DMBackwardSm100:
         # perf ablations (numerically WRONG, timing attribution only): comma list of
         # pamax (fixed P^T scale), dsamax (no dS amax / exchange), dqx (no dQ SF exchange wait)
         self.dm_abl = tuple(x for x in os.environ.get("DM_ABL", "").split(",") if x)
-        # variant knobs for same-process A/B (bwd.py keys the compile cache on DM_BWD_OPTS)
-        self.dm_opts = tuple(x for x in os.environ.get("DM_BWD_OPTS", "").split(",") if x)
         # DM d3nh (default in det; 'd3nh' forces it in nd, 'nod3nh' disables): an opaque per-iteration zero in the
         # MMA warp's smem descriptor starts keeps ptxas from hoisting every per-k-step 64-bit descriptor into the
         # uniform registers (UR exhaustion -> 69 STL/LDL in the 48-register MMA warp in det). Same MMAs: bitwise.
@@ -1071,7 +1071,7 @@ class DMBackwardSm100:
                 self.dQ_reduce_ncol_t2r = 32
                 # DM dq32 / dq32s1: 32-column staging chunks (half the per-tile r2s/barrier/bulk-add rounds),
                 # 2 stages (+16 KB smem) or 1 stage (same smem as today); same adds per element, same order
-                _dqo = tuple(x for x in os.environ.get("DM_BWD_OPTS", "").split(",") if x)
+                _dqo = self.dm_opts
                 if "dq32" in _dqo:
                     self.dQ_reduce_ncol, self.sdQaccum_stage = 32, 2
                 # DM dqnd nd default 32x2 is OFF in the composed build: on top of dsqw it

@@ -92,27 +92,27 @@ namespace fp11d {
 // One thread per dQ row; ascending-(j, w) fp64 chain (header comment).
 __global__ void __launch_bounds__(64, 1)
 fp11_delta_reduce_kernel(float const* __restrict__ part, float* __restrict__ dlt,
-                         int nbn, int seqlen_q, bool is_causal) {
-    int const mb = blockIdx.x;
+                         int nbn, int seqlen_q, bool is_causal, int row_start = 0, int part_rows = 0) {
+    int const mb = blockIdx.x + row_start / 64;
     int const bh = blockIdx.y;
     int const i = mb * 64 + threadIdx.x;
     if (i >= seqlen_q) { return; }
     int const jn = is_causal ? (mb + 1 < nbn ? mb + 1 : nbn) : nbn;
-    float const* col = part + int64_t(bh) * nbn * 2 * seqlen_q + i;
+    int const stride = part_rows != 0 ? part_rows : seqlen_q;
+    float const* col = part + int64_t(bh) * nbn * 2 * stride + (i - row_start);
     double acc = 0.0;
     // Unrolled for load-issue ILP only: the fp64 accumulation ORDER is the
     // documented (j ascending, half 0 then 1) chain, unchanged.
     #pragma unroll 4
     for (int j = 0; j < jn; ++j) {
-        acc += double(col[int64_t(2 * j) * seqlen_q]);        // warpgroup half 0
-        acc += double(col[int64_t(2 * j + 1) * seqlen_q]);    // warpgroup half 1
+        acc += double(col[int64_t(2 * j) * stride]);        // warpgroup half 0
+        acc += double(col[int64_t(2 * j + 1) * stride]);    // warpgroup half 1
     }
     dlt[int64_t(bh) * seqlen_q + i] = float(acc);
 }
 
 }  // namespace fp11d
 
-#include "fp11_delta_v3.h"   // ## FP11-M16 lever G: 256 keys per CTA, two n-blocks per warpgroup (takes precedence over P0V2)
 #include "fp11_delta_v4.h"   // ## FP11-M17 T2a: v3 with the wgmma issue software-pipelined across stages (precedence over P0V3)
 
 // ## FP11-M5: v11-specific symbol (same no-weak-overlap rationale as
@@ -120,133 +120,4 @@ fp11_delta_reduce_kernel(float const* __restrict__ part, float* __restrict__ dlt
 template <bool Is_causal>
 void run_flash_delta_fp11_d256(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     run_flash_delta_v4_fp11_d256<Is_causal>(params, stream);
-    return;
-    using Element = cutlass::float_e4m3_t;
-    using ElementAccum = float;
-    using ArchTag = cutlass::arch::Sm90;
-    static constexpr int kBlockM = 64;
-    static constexpr int kBlockN = 64;
-    static constexpr int kHeadDim = 256;
-    // FLAGGED DEVIATION from D3's "same pipeline", speed-only: pass 0 runs
-    // Q and dO at 3 stages (pass 1: 2 and 1).  Pass 0's per-tile work is
-    // ~4x smaller than pass 1's, so the shallow staging exposed both the dO
-    // release->refill latency and the Q/dO tile stream's L2 latency (pass 0
-    // re-reads every Q/dO tile once per key-block CTA, ~4.3 GB of mostly
-    // L2-served traffic at B2H8 N8192: near the kernel's binding resource).
-    // Staging depth changes NO realized arithmetic (same bytes staged, same
-    // chains); the M5 gates re-verify the checksums + all output hashes on
-    // this exact configuration.
-    static constexpr int Stages = 3;
-    static constexpr int Stages_dO = 3;
-    static constexpr int Stages_dS = 1;
-
-    int const seqlen_q = params.seqlen_q;
-    int const seqlen_k = params.seqlen_k;
-    int const seqlen_q_rounded = params.seqlen_q_rounded;
-
-    using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
-    using ClusterShape = cute::Shape<_1, Int<1>, _1>;
-    using CollectiveMainloop = flash::CollectiveMainloopBwdSm90Fp8V10<
-        Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, ArchTag,
-        Is_causal, false /*Is_local*/, false /*Has_softcap*/, false /*Varlen*/, false /*Deterministic*/,
-        false /*SdP_swapAB*/, true /*dKV_swapAB*/, true /*dQ_swapAB*/,
-        2 /*NumMmaWarpGroups*/, 1, 1, 1, false /*Mma_dP_is_RS*/, true /*DeltaPass0*/>;
-    using CollectiveEpilogue = flash::DeltaNoEpilogue;
-    using Scheduler = std::conditional_t<
-        Is_causal,
-        flash::SingleTileBwdLPTScheduler<false /*Varlen*/, kBlockN, false /*SPT*/>,
-        flash::SingleTileScheduler<false /*Varlen*/, false /*Split*/, false /*PackGQA*/, kBlockN>
-    >;
-    using AttnKernel = flash::enable_sm90<flash::FlashAttnBwdSm90Fp8V10<
-        CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
-
-    typename CollectiveMainloop::Arguments mainloop_args {
-        static_cast<Element const*>(params.q_ptr),
-        {seqlen_q, params.d, params.h, params.b},  // shape_Q
-        {params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride},
-        static_cast<Element const*>(params.k_ptr),
-        {seqlen_k, params.d, params.h_k, params.b},  // shape_K
-        {params.k_row_stride, _1{}, params.k_head_stride, params.k_batch_stride},
-        static_cast<Element const*>(params.v_ptr),
-        {seqlen_k, params.dv, params.h_k, params.b},  // shape_V
-        {params.v_row_stride, _1{}, params.v_head_stride, params.v_batch_stride},
-        static_cast<Element const*>(params.do_ptr),
-        {seqlen_q, params.dv, params.h, params.b},  // shape_dO
-        {params.do_row_stride, _1{}, params.do_head_stride, params.do_batch_stride},
-        // ## FQ8 twins: [d, seq, head, batch], seq-contiguous ([BH, D, N] tensors).
-        static_cast<Element const*>(params.qt_ptr),
-        {params.d, seqlen_q, params.h, params.b},   // shape_Qt (dead slot)
-        {int64_t(seqlen_q), _1{}, int64_t(params.d) * seqlen_q, int64_t(params.d) * seqlen_q * params.h},
-        static_cast<Element const*>(params.kt_ptr),
-        {params.d, seqlen_k, params.h_k, params.b},  // shape_Kt
-        {int64_t(seqlen_k), _1{}, int64_t(params.d) * seqlen_k, int64_t(params.d) * seqlen_k * params.h_k},
-        static_cast<Element const*>(params.dot_ptr),
-        {params.dv, seqlen_q, params.h, params.b},  // shape_dOt (dead slot)
-        {int64_t(seqlen_q), _1{}, int64_t(params.dv) * seqlen_q, int64_t(params.dv) * seqlen_q * params.h},
-        params.q8s_ptr, params.k8s_ptr, params.v8s_ptr, params.do8s_ptr,
-        params.nblk_q, params.nblk_k,
-        static_cast<ElementAccum*>(params.dq_accum_ptr),
-        {seqlen_q_rounded * params.d_rounded, params.h, params.b},  // shape_dQaccum
-        {_1{}, seqlen_q_rounded * params.d_rounded, params.d_rounded * seqlen_q_rounded * params.h},
-        static_cast<float*>(params.softmax_lse_log2_ptr),
-        {seqlen_q_rounded, params.h, params.b},  // shape_LSE
-        {_1{}, seqlen_q_rounded, params.h * seqlen_q_rounded},  // stride_LSE_log2
-        static_cast<float*>(params.dsoftmax_sum),   // dead values (loaded, never read)
-        {_1{}, seqlen_q_rounded, params.h * seqlen_q_rounded},  // stride_dPsum
-        1.0f,       // softmax_scale (sm is baked into the Q codes; unused here)
-        -1, -1, 0,  // window_size_left/right, attention_chunk
-        0.0f,       // softcap
-        params.b,
-        params.dq_semaphore,
-        params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k,
-        static_cast<Element*>(params.ds8_ptr),      // descriptor-only dummy
-        params.psi_ptr,                              // never written in pass 0
-        cute::ceil_div(params.seqlen_q, kBlockM), cute::ceil_div(params.seqlen_k, kBlockN),
-        params.dlt_part_ptr,
-        params.dbg_rows_ptr, params.dbg_rowsabs_ptr, params.dbg_cks_ptr
-    };
-    typename CollectiveEpilogue::Arguments epilogue_args {};
-
-    int num_blocks_n = cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
-    num_blocks_n = cutlass::round_up(num_blocks_n, size<1>(ClusterShape{}));
-    typename flash::TileSchedulerArguments scheduler_args {
-        num_blocks_n, params.h, params.b, 1 /*num_splits*/,
-        params.h / params.h_k,
-        params.seqlen_k,
-        params.seqlen_q, params.d, params.dv, sizeof(Element),
-        params.tile_count_semaphore, params.cu_seqlens_k, params.seqused_k
-    };
-
-    int device;
-    cudaGetDevice(&device);
-    typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
-    });
-
-    dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
-    dim3 block_dims = AttnKernel::get_block_shape();
-    int smem_size = AttnKernel::SharedStorageSize;
-    if (smem_size >= 48 * 1024) {
-        CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<AttnKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    }
-    if (std::getenv("DM_DEBUG")) {
-        fprintf(stderr, "[delta_matching pass 0] smem_size=%d grid=(%d,%d,%d) block=(%d,%d,%d)\n",
-                smem_size, grid_dims.x, grid_dims.y, grid_dims.z, block_dims.x, block_dims.y, block_dims.z);
-    }
-    CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
-    if (std::getenv("DM_DEBUG")) {
-        cudaError_t e_ = cudaGetLastError();
-        fprintf(stderr, "[delta_matching pass 0] post-launch cudaGetLastError: %s\n", cudaGetErrorString(e_));
-    }
-
-    // ## PASS 0.5: the fixed-order reduce (stream-ordered behind pass 0).
-    {
-        int const nbm = cute::ceil_div(params.seqlen_q, kBlockM);
-        int const nbn = cute::ceil_div(params.seqlen_k, kBlockN);
-        dim3 grid(nbm, params.b * params.h, 1);
-        fp11d::fp11_delta_reduce_kernel<<<grid, 64, 0, stream>>>(
-            params.dlt_part_ptr, params.dlt_ptr, nbn, params.seqlen_q, Is_causal);
-        cudaError_t e_ = cudaGetLastError();
-        if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching pass 0.5] launch: %s\n", cudaGetErrorString(e_)); exit(1); }
-    }
 }

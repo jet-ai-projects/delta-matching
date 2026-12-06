@@ -60,7 +60,7 @@ class DmHd256Mx2:
 
     def __init__(self, mode: str, causal: bool, dbg: int = 0, knob: str = "", ordf: bool = False, dqopt: bool = False,
                  q3: bool = False, lpt: str = "", xs: bool = False, sp: bool = False, x2: bool = False, esf: bool = False,
-                 yr: bool = False):
+                 yr: bool = False, rectangular: bool = False):
         """ordf: tcgen05 thread-sync fence pairs on every cross-thread TMEM hand-off (ordinv sites BW1-BW3, BW9 mapped to this
         schedule: sc full -> ld (after), ld -> sc release (before), sc acquire -> S/dP MMA (after), cd acquire -> SF st (after),
         epilogue / teardown); host default True (DM_HD256_ORDF), as DmHd256Mx."""
@@ -109,6 +109,8 @@ class DmHd256Mx2:
         self.mode = mode
         self.causal = bool(causal)
         self.dbg = int(dbg)
+        self.rectangular = bool(rectangular)
+        assert not self.rectangular or (mode == "dq" and not causal and not dbg & 2)
         self.has_dp = mode != "dv"
         self.rows_are_keys = mode != "dq"
         self.threads = 320
@@ -194,7 +196,7 @@ class DmHd256Mx2:
         if const_expr(self.rows_are_keys):
             nhl = rep
         c_lo = Int32(0)
-        c_hi = n_t
+        c_hi = cute.size(mYa.shape[0]) // 128 if const_expr(self.rectangular) else n_t
         if const_expr(self.causal):
             if const_expr(self.rows_are_keys):
                 c_lo = rt

@@ -27,6 +27,11 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     // carries the fields but compiles no code that reads them.
     float* dlt_part_ptr;
     float* dlt_ptr;
+    // Only the CP pass-0 parts op supplies these. The old delta output is unchanged.
+    float* dlt_mass_part_ptr;
+    float* dlt_mass_ptr;
+    int dlt_query_begin;   // Start row of the D256 reduction slab, in the full Q sequence.
+    int dlt_query_rows;    // Scratch row extent, shared by the numerator and mass.
     float* dbg_rows_ptr;
     float* dbg_rowsabs_ptr;
     unsigned int* dbg_cks_ptr;
@@ -49,6 +54,7 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     float* dq_acc_ptr;
     int64_t dqa_row_stride, dqa_head_stride;
     int dq_acc_mode;
+    bool kv_psi_only;  // Keep the realized tile scales, skip dS stores and pass 2.
 };
 
 // ## FQ8: fwd params extension (per-block scales).

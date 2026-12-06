@@ -300,6 +300,8 @@ class DMPass0Sm100:
         # rows 0-15 of each quadrant, warps 8-11 / 12-15 (the "correction" ids) = stage 0 / 1 rows 16-31; MMA / epilogue /
         # load / empty move to 16-19 (640 threads). Bitwise the h2+ts path (see tl_loop).
         self.dm_tl = "tl" in _fl0 and self.q_stage == 2 and self.use_tma_KV   # else: the default h2 path
+        self.dm_ndout = "ndout" in _fl0
+        assert not self.dm_ndout or self.dm_tl, "additive delta requires the dense two-stage tl path"
         if self.dm_tl:
             assert self.dm_h2 and self.dm_ts and not self.dm_c3 and self.dm_b6 == 0 and _r3m(self.dm_exp_variant) == 0
             assert self.dm_exp_variant.split("+")[0] in ("p3_16_0", "mufu"), "tl: all-MUFU P only"
@@ -2784,9 +2786,14 @@ class DMPass0Sm100:
             if par == 0:
                 tn64 = (Float64(ts_s[0]) + Float64(o_sn)) + (Float64(ts_e[0]) + Float64(o_en))
                 td64 = (Float64(ts_s[1]) + Float64(o_sd)) + (Float64(ts_e[1]) + Float64(o_ed))
-                delta = Float32(tn64 / td64) if td64 != Float64(0.0) else Float32(0.0)
-                if row < seqlen.seqlen_q:
-                    mLSE[row, head_idx, batch_idx] = delta
+                if const_expr(self.dm_ndout):
+                    if row < seqlen.seqlen_q:
+                        mLSE[row, head_idx, batch_idx] = Float32(tn64)
+                        aux[6][batch_idx, head_idx, row] = Float32(td64)
+                else:
+                    delta = Float32(tn64 / td64) if td64 != Float64(0.0) else Float32(0.0)
+                    if row < seqlen.seqlen_q:
+                        mLSE[row, head_idx, batch_idx] = delta
             work_tile = tile_scheduler.advance_to_next_work()
 
     @cute.jit

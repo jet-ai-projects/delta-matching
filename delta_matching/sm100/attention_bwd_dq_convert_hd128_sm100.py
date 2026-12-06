@@ -4,9 +4,10 @@ postprocess (fp32 accumulator * scale -> bf16, same loads, arithmetic and
 stores, so dQ is bitwise the serial postprocess), launched with PDL right after
 the backward main kernel; each CTA converts a tile as soon as it is final.
 
-Readiness uses the deterministic dQ lock counters the backward maintains: a dQ
-tile (b, h, m), slot r of the 2-CTA pair, is final at min(ceil(N / 256), ceil((m
-+ 1) * tile_m / 256)) writes when causal, ceil(N / 256) otherwise. Per CTA,
+Readiness uses the deterministic dQ lock counters the backward maintains. A dQ
+tile (b, h, m), slot r of the 2-CTA pair, is final at min(ceil(Nk / 256),
+ceil((m + 1) * tile_m / 256)) writes for square causal attention and ceil(Nk / 256)
+for noncausal attention. Per CTA,
 thread 0 takes the next tile from the backward's completion queue, polls its
 counters with ld.acquire.gpu (bounded: traps after about 2^24 polls instead of
 hanging), then bar.sync, fence.proxy.async.global on every thread (the writers'
@@ -16,6 +17,7 @@ release; the counters are zeroed per call by the backward host path before the
 next main kernel, and the converter only reads them.
 """
 import inspect
+import threading
 
 import cutlass
 import cutlass.cute as cute
@@ -24,6 +26,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
 import flash_attn.cute.flash_bwd_postprocess as fa_postprocess
+from delta_matching.sm100 import launch_cache_sm100
 from delta_matching.sm100.cute_ptx_sm100 import fence_proxy_async_global, ld_shared_b32, poll_acquire_ge_or_trap, st_shared_b32
 
 
@@ -50,20 +53,21 @@ FA4_POSTPROCESS_SOURCE = inspect.getsource(fa_postprocess)
 def patch_postprocess_source(src: str) -> str:
     subs = [
         ("class FlashAttentionBackwardPostprocess:", "class DqConvertBase:"),
-        # __call__: two extra arguments (readiness counters, kind) before the stream
+        # Pass the counters, queue and number of K tiles before the stream.
         ("        mCuTotalMBlocks: Optional[cute.Tensor] = None,\n        # Always keep stream as the last parameter",
          "        mCuTotalMBlocks: Optional[cute.Tensor] = None,\n        mDmSem: Optional[cute.Tensor] = None,\n        mDmQ: Optional[cute.Tensor] = None,\n"
+         "        dm_key_tiles: cutlass.Int32 = 0,\n"
          "        # Always keep stream as the last parameter"),
         ("            tile_sched_params,\n            TileScheduler,\n        ).launch(\n            grid=grid_dim,\n"
          "            block=[self.num_threads, 1, 1],\n            smem=smem_size,\n            stream=stream,\n        )",
-         "            tile_sched_params,\n            TileScheduler,\n            mDmSem,\n            mDmQ,\n        ).launch(\n            grid=grid_dim,\n"
+         "            tile_sched_params,\n            TileScheduler,\n            mDmSem,\n            mDmQ,\n            dm_key_tiles,\n        ).launch(\n            grid=grid_dim,\n"
          "            block=[self.num_threads, 1, 1],\n            smem=smem_size,\n            stream=stream,\n"
          "            use_pdl=True,\n        )"),
         ("        tile_sched_params: ParamsBase,\n        TileScheduler: cutlass.Constexpr[Callable],\n    ):\n"
          "        # ///////////////////////////////////////////////////////////////////////////////\n"
          "        # Get shared memory buffer",
          "        tile_sched_params: ParamsBase,\n        TileScheduler: cutlass.Constexpr[Callable],\n"
-         "        mDmSem: Optional[cute.Tensor],\n        mDmQ: Optional[cute.Tensor],\n    ):\n"
+         "        mDmSem: Optional[cute.Tensor],\n        mDmQ: Optional[cute.Tensor],\n        dm_key_tiles: cutlass.Int32,\n    ):\n"
          "        # ///////////////////////////////////////////////////////////////////////////////\n"
          "        # Get shared memory buffer"),
         ("        m_block, head_idx, batch_idx, _ = work_tile.tile_idx\n",
@@ -72,7 +76,7 @@ def patch_postprocess_source(src: str) -> str:
          "        if const_expr(mDmQ is not None ):\n"
          "            m_block, head_idx, batch_idx = self.pick_ready_tile(mDmSem, mDmQ, sdQaccum_flat, tidx)\n"
          "        if work_tile.is_valid_tile:\n"
-         "            self.wait_tile_final(mDmSem, m_block, head_idx, batch_idx, tidx, mdQ.shape[1])\n"),
+         "            self.wait_tile_final(mDmSem, m_block, head_idx, batch_idx, tidx, dm_key_tiles)\n"),
     ]
     # 2-CTA dQ path: the tile goes gmem -> registers -> sdQ (bf16) -> gmem; the fp32 sdQaccum staging buffer is not
     # used there, so size the smem for sdQ only (2x the converter CTAs per SM in bwd main's tail)
@@ -143,12 +147,11 @@ class DqConvertHd128(PatchedPostprocess):
         return t % mt, (t // mt) % nh, t // (mt * nh)
 
     @cute.jit
-    def wait_tile_final(self, mDmSem, m_block, head_idx, batch_idx, tidx, seqlen):
+    def wait_tile_final(self, mDmSem, m_block, head_idx, batch_idx, tidx, key_tiles):
         if const_expr(mDmSem is not None):
-            nk = (seqlen + self.dm_ctn - 1) // self.dm_ctn
-            fin = nk
+            fin = key_tiles
             if const_expr(self.dm_causal):
-                fin = cutlass.min(nk, ((m_block + 1) * self.tile_m + self.dm_ctn - 1) // self.dm_ctn)
+                fin = cutlass.min(key_tiles, ((m_block + 1) * self.tile_m + self.dm_ctn - 1) // self.dm_ctn)
             if tidx == 0:
                 nh = cute.size(mDmSem, mode=[1])
                 nt = cute.size(mDmSem, mode=[2])
@@ -169,6 +172,7 @@ def make_compile_cache():
 
 
 COMPILE_CACHE = None
+_CACHE_LOCK = threading.Lock()
 
 
 def compile_converter(key):
@@ -187,14 +191,14 @@ def compile_converter(key):
     conv = DqConvertHd128(dtype, hdim, arch, block_size, num_threads, atom_layout, swap_ab, use_2cta_instrs=use_2cta_instrs,
                       cluster_size=cluster_size, hdim_multiple_of=hdim_multiple_of, accum_order=accum_order,
                       pack_factor=1, dm_causal=dm_causal, dm_ctn=dm_ctn)
-    return cute.compile(conv, mdQaccum, mdQ, cutlass.Float32(0.0), None, None, None, None, mSem, mQ_,
+    return cute.compile(conv, mdQaccum, mdQ, cutlass.Float32(0.0), None, None, None, None, mSem, mQ_, cutlass.Int32(0),
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True), options="--enable-tvm-ffi")
 
 
 def convert_dq_tail(sem, accum, output, scale, cu_seqlens, seqused, arch, dtype, hdim, block_size, num_threads,
                   atom_layout, swap_ab, use_2cta_instrs=False, cluster_size=1, cu_total_m_blocks=None,
                   sink_tensors=None, hdim_multiple_of=32, accum_order=None, pack_factor=1, *, fake_mode,
-                  dm_causal, dm_ctn, queue=None):
+                  dm_causal, dm_ctn, queue=None, seqlen_k=None):
     """
     Drop-in for interface._bwd_postprocess_convert with the readiness semaphore and the
     kind / counts.
@@ -202,11 +206,16 @@ def convert_dq_tail(sem, accum, output, scale, cu_seqlens, seqused, arch, dtype,
     global COMPILE_CACHE
     assert cu_seqlens is None and seqused is None and sink_tensors is None and pack_factor == 1, "tconv: dense only"
     assert cu_total_m_blocks is None
-    if COMPILE_CACHE is None:
-        COMPILE_CACHE = make_compile_cache()
     key = (dtype, hdim, block_size, num_threads, atom_layout, swap_ab, use_2cta_instrs, cluster_size, arch,
            hdim_multiple_of, accum_order, bool(dm_causal), int(dm_ctn))
-    if key not in COMPILE_CACHE:
-        COMPILE_CACHE[key] = compile_converter(key)
-    if not fake_mode:
-        COMPILE_CACHE[key](accum, output, scale, None, None, None, None, sem, queue)
+    with _CACHE_LOCK:
+        if COMPILE_CACHE is None:
+            COMPILE_CACHE = launch_cache_sm100.RecCache(make_compile_cache())
+        cache = COMPILE_CACHE
+        if key not in cache:
+            cache[key] = compile_converter(key)
+        launch = None if fake_mode else cache[key]
+    if launch is not None:
+        seqlen_k = output.shape[1] if seqlen_k is None else seqlen_k
+        key_tiles = (seqlen_k + dm_ctn - 1) // dm_ctn
+        launch(accum, output, scale, None, None, None, None, sem, queue, key_tiles)

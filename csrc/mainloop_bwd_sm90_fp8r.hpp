@@ -342,6 +342,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         float* const ptr_dbg_rows;
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
+        bool const kv_psi_only;
     };
 
     struct Params {
@@ -382,6 +383,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         float* const ptr_dbg_rows;
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
+        bool const kv_psi_only;
     };
 
     static Params
@@ -414,7 +416,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
                 args.softmax_scale, args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 args.num_batch, args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 tma_store_dS8, args.ptr_psi, args.nbm, args.nbn,
-                args.ptr_dbg_rows, args.ptr_dbg_rowsabs, args.ptr_dbg_cks};
+                args.ptr_dbg_rows, args.ptr_dbg_rowsabs, args.ptr_dbg_cks, args.kv_psi_only};
     }
 
     CUTLASS_DEVICE
@@ -695,6 +697,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         Tensor tdS8s1 = blk_tma_dS8.partition_S(sdS1);
         // The WG's box store of tile m (buffer m & 1 under DSDEFER; the single buffer otherwise), issued by the elected thread.
         auto fq8_issue_ds_store = [&](int m) {
+            if (params.kv_psi_only) { return; }
             Tensor gdS8 = mdS8(_, _, n_block, m, fq8_bh);
             Tensor gdS8h = local_tile(gdS8, Shape<Int<kBlockM>, Int<kDsHalfN>>{}, make_coord(_0{}, warp_group_idx));
             Tensor tdS8g = blk_tma_dS8.partition_D(gdS8h);
@@ -707,6 +710,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
         // (every thread has fenced its stmatrix of tile m by then).  Double-buffered by m parity.
         int const fq8_m_first = m_block;
         auto fq8_issue_ds_cta = [&](int m) {
+            if (params.kv_psi_only) { return; }
             Tensor gdS8 = mdS8(_, _, n_block, m, fq8_bh);
             {   // this warpgroup's half only
                 int const w = warp_group_idx;

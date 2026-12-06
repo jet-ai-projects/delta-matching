@@ -476,7 +476,7 @@ class DMFwdHd256MxSm100:
             head_idx = (u % n_hb) % n_h
             batch_idx = (u % n_hb) // n_h
         kv_head_idx = head_idx // self.qhead_per_kvhead
-        n_block_max = m_block + 1 if const_expr(self.is_causal) else n_m
+        n_block_max = m_block + 1 if const_expr(self.is_causal) else cute.size(mK.shape[0]) // self.n_block_size
         cnt = n_block_max
         if const_expr(self.trace):
             cta_lin = bidx + n_m * (bidy + cute.arch.grid_dim()[1] * bidz)

@@ -15,6 +15,7 @@ from flash_attn.cute import cache_utils, config as fa_config
 from .dm_fwd_sm100 import DMForwardSm100
 from . import launch_cache_sm100
 from .compile_cache_sm100 import compile_env, fingerprint
+from .fa4_dispatch import bind_fa4_forward
 from delta_matching.sm100.attention_math_sm100 import ex2_poly6_2
 _env = launch_cache_sm100.env
 
@@ -142,40 +143,40 @@ def dm_fwd(q8, qs, k8, ks, v8, vs, causal: bool, config_override: dict | None = 
 
 def _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over, *, max_logit=None):
     ids = {id(qsc), id(ksc), id(vsc)} - {id(None)}
+    validate_tensor, to_cute_tensor = fi._validate_tensor, fi.to_cute_tensor
 
     def validate(t, name, *a, **k):
         if name.endswith("_descale"):
             return
-        return orig[1](t, name, *a, **k)
+        return validate_tensor(t, name, *a, **k)
 
     def tct(t, *a, **k):
         if id(t) in ids:          # scales are (B, H, NB) with NB unit-stride
             k["leading_dim"] = 2
-        return orig[4](t, *a, **k)
+        return to_cute_tensor(t, *a, **k)
 
-    from flash_attn.cute import utils as _fu
+    return_max_logit = max_logit is not None
+    poly6 = "poly6" in _env("DM_FWD_OPTS", "").split(",")
     with _LOCK:
-        orig = (fi.FlashAttentionForwardSm100, fi._validate_tensor, fi._flash_attn_fwd.compile_cache,
-                fi.select_fwd_config, fi.to_cute_tensor)
-        _emu0 = _fu.ex2_emulation_2
-        return_max_logit = max_logit is not None
-        if "poly6" in _env("DM_FWD_OPTS", "").split(","):
+        forward = bind_fa4_forward(
+            launch_cache_sm100.RecCache(_cache(return_max_logit)),
+            FlashAttentionForwardSm100=_DMForwardWithMaxLogit if return_max_logit else DMForwardSm100,
+            _validate_tensor=validate, to_cute_tensor=tct,
+            select_fwd_config=_select(fi.select_fwd_config, over, return_max_logit=return_max_logit),
+        )
+        if poly6:
+            from flash_attn.cute import utils as _fu
+
             # poly6: the FA4 ex2-emulation slots (ex2_emu_freq / ex2_emu_start_frg) use the degree-6 polynomial
             # (ex2_poly6_2: at least as accurate as ex2.approx.ftz on every element metric) - trace-time only
+            original_emulation = _fu.ex2_emulation_2
             _fu.ex2_emulation_2 = lambda x, y, **kw: ex2_poly6_2(x, y)
-        fi.FlashAttentionForwardSm100 = _DMForwardWithMaxLogit if return_max_logit else DMForwardSm100
-        fi._validate_tensor = validate
-        fi._flash_attn_fwd.compile_cache = launch_cache_sm100.RecCache(_cache(return_max_logit))
-        fi.select_fwd_config = _select(orig[3], over, return_max_logit=return_max_logit)
-        fi.to_cute_tensor = tct
         try:
-            out, lse, *_ = fi._flash_attn_fwd(
+            out, lse, *_ = forward(
                 q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
                 q_descale=qsc, k_descale=ksc, v_descale=vsc, pack_gqa=False,
                 aux_tensors=[max_logit] if return_max_logit else None)
-            ret = (out, lse)
         finally:
-            _fu.ex2_emulation_2 = _emu0
-            (fi.FlashAttentionForwardSm100, fi._validate_tensor, fi._flash_attn_fwd.compile_cache,
-             fi.select_fwd_config, fi.to_cute_tensor) = orig
-    return ret
+            if poly6:
+                _fu.ex2_emulation_2 = original_emulation
+    return out, lse

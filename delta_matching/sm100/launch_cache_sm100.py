@@ -9,8 +9,8 @@ argument structure).  A plan is then built that maps every tensor argument
 either to one of the caller's input tensors (same storage, recreated as the same
 view of the first input on that storage; the aliasing pattern of the inputs is
 part of the key), or to a fresh allocation whose provenance was observed while
-recording: torch.empty(_like) / torch.zeros(_like) (hooked during the recording
-call; empty results sentinel-filled) and untouched by host code before the first
+recording: torch.empty(_like) / torch.zeros(_like) (observed on the recording
+thread; empty results sentinel-filled) and untouched by host code before the first
 kernel that uses it.  Later calls with the same key skip the host interface and
 just call the recorded compiled functions with the new tensors.  Kernel
 launches, kernel arguments' values and launch order are identical, so results
@@ -18,16 +18,22 @@ are bitwise identical to the slow path.  Any buffer of other provenance (made by
 another op, written by host code, never seen by a kernel) disables the fast path
 for that key (WHY records the reason). Disable globally with DM_FASTPATH=0.
 """
+from contextlib import contextmanager
+from functools import partial
 import os
 import threading
 
 import torch
+from torch.overrides import TorchFunctionMode
 
 __all__ = ["ENABLED", "EPOCH", "WHY", "ND_REL", "ND_BLK", "ND_ELEM", "env", "RecCache", "Plan", "key_of", "call"]
 
 ENABLED = os.environ.get("DM_FASTPATH", "1") != "0"
 THREAD_STATE = threading.local()
 EPOCH = [0]     # bumped by every compile-cache miss / insert and every cute.compile (incl. the CuTe producers, quant.py)
+_compile_hook_lock = threading.Lock()
+_compile_hook_users = 0
+_compile_hook = None
 
 try:                        # os.environ.get without the Mapping machinery (same lookup + decode; ~10x cheaper)
     ENV_DATA, ENV_ENCODE, ENV_DECODE = os.environ._data, os.environ.encodekey, os.environ.decodevalue
@@ -104,16 +110,17 @@ def storage_ptr(t):
 
 
 SENTINEL = 0xFF          # recording only: torch.empty results are filled with this byte (NaN for float dtypes)
+ALLOCATION_KINDS = {torch.empty: "e", torch.empty_like: "e", torch.zeros: "z", torch.zeros_like: "z"}
 
 
-class Recorder:
+class Recorder(TorchFunctionMode):
     def __init__(self, input_ptrs):
         self.calls = []
         self.zero = {}            # storage ptr -> bool (all bytes zero when the first kernel touching it was called)
         self.input_ptrs = input_ptrs
         self.kind = {}            # storage ptr -> "e" / "z": allocated by torch.empty(_like) / torch.zeros(_like)
         self.state = {}           # storage ptr -> "e" (still all-sentinel) / "z" (still all-zero) / False, at first use
-        self.keep = []            # hooked allocations stay alive while recording: their pointers can't be reused
+        self.keep = []            # recorded allocations stay alive so their pointers can't be reused
 
     def log(self, fn, args, kw):
         for t in tensor_leaves((args, kw), []):
@@ -130,29 +137,23 @@ class Recorder:
                 self.state[p] = "z" if self.zero[p] else False
         self.calls.append((fn, args, kw))
 
-    def hooks(self):
-        """
-        Patch torch allocation entry points (recording call only) to learn how each kernel
-        buffer was created.
-        """
-        orig = {n: getattr(torch, n) for n in ("empty", "zeros", "empty_like", "zeros_like")}
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        kind = ALLOCATION_KINDS.get(func)
+        if kind is not None:
+            self.record_allocation(result, kind)
+        return result
 
-        def mk(n, kind):
-            o = orig[n]
-
-            def w(*a, **k):
-                t = o(*a, **k)
-                if isinstance(t, torch.Tensor) and t.is_cuda and type(t) is torch.Tensor:
-                    if kind == "e" and t.numel():
-                        t.view(-1).view(torch.uint8).fill_(SENTINEL) if t.is_contiguous() else None
-                    if kind == "z" or t.is_contiguous():
-                        self.kind[storage_ptr(t)] = kind
-                        self.keep.append(t)
-                return t
-            return w
-        for n, kind in (("empty", "e"), ("empty_like", "e"), ("zeros", "z"), ("zeros_like", "z")):
-            setattr(torch, n, mk(n, kind))
-        return orig
+    def record_allocation(self, tensor, kind):
+        if type(tensor) is not torch.Tensor or not tensor.is_cuda:
+            return
+        if kind == "e":
+            if not tensor.is_contiguous():
+                return
+            if tensor.numel():
+                tensor.view(-1).view(torch.uint8).fill_(SENTINEL)
+        self.kind[storage_ptr(tensor)] = kind
+        self.keep.append(tensor)
 
 
 def view_spec(t, base):
@@ -195,7 +196,7 @@ class Plan:
             if p not in allocs:
                 st = t.untyped_storage()
                 k = rec.state.get(p)
-                # only buffers of known provenance are replayable: created by a hooked torch.empty(_like) /
+                # only buffers of known provenance are replayable: created by a recorded torch.empty(_like) /
                 # torch.zeros(_like) and untouched by host code until the first kernel that uses them (re-created the
                 # same way). Anything else (made by another torch op, written by host code, never seen by a kernel)
                 # makes the plan non-replayable (its bytes would depend on the recording call's data).
@@ -448,6 +449,54 @@ def verify_plan(k, plan, inputs, slow, pre, reset, cmp, loose):
     return ret
 
 
+def _count_compile(compile, *args, **kwargs):
+    if getattr(THREAD_STATE, "rec", None) is not None:
+        EPOCH[0] += 1
+    return compile(*args, **kwargs)
+
+
+class _CompileTracker:
+    def __init__(self, compile):
+        self.__wrapped__ = compile
+
+    def __call__(self, *args, **kwargs):
+        return _count_compile(self.__wrapped__, *args, **kwargs)
+
+    def __getitem__(self, options):
+        return _CompileTracker(self.__wrapped__[options])
+
+    def __getattr__(self, name):
+        value = getattr(self.__wrapped__, name)
+        if name in ("compile_to", "to_precompiled_mlir"):
+            return partial(_count_compile, value)
+        return value
+
+
+@contextmanager
+def _track_cute_compiles():
+    """Detect a cold compile even when it bypasses a recorder-wrapped cache."""
+    import cutlass.cute as cute
+
+    global _compile_hook_users, _compile_hook
+    with _compile_hook_lock:
+        if _compile_hook_users == 0:
+            original = cute.compile
+            counted = _CompileTracker(original)
+            _compile_hook = original, counted
+            cute.compile = counted
+        _compile_hook_users += 1
+    try:
+        yield
+    finally:
+        with _compile_hook_lock:
+            _compile_hook_users -= 1
+            if _compile_hook_users == 0:
+                original, counted = _compile_hook
+                if cute.compile is counted:
+                    cute.compile = original
+                _compile_hook = None
+
+
 def call(tag, inputs: dict, extra, slow, pre=None, reset=None, cmp=None, loose=()):
     """
     slow(): runs the normal host path (must fetch compiled fns through RecCache-wrapped
@@ -471,23 +520,14 @@ def call(tag, inputs: dict, extra, slow, pre=None, reset=None, cmp=None, loose=(
     if any(isinstance(t, torch._subclasses.fake_tensor.FakeTensor) for t in inputs.values() if t is not None):
         return slow()          # fake tensors (AOT compile): never planned (no plan exists for their keys)
     rec = Recorder({storage_ptr(t) for t in inputs.values() if t is not None})
+    previous_rec = getattr(THREAD_STATE, "rec", None)
     THREAD_STATE.rec = rec
-    orig = rec.hooks()
-    import cutlass.cute as cute
-    ccomp = cute.compile
-
-    def compile_counted(*a, **kw):
-        EPOCH[0] += 1
-        return ccomp(*a, **kw)
-    cute.compile = compile_counted
     e0 = EPOCH[0]
     try:
-        ret = slow()
+        with _track_cute_compiles(), rec:
+            ret = slow()
     finally:
-        cute.compile = ccomp
-        for n, f in orig.items():
-            setattr(torch, n, f)
-        THREAD_STATE.rec = None
+        THREAD_STATE.rec = previous_rec
     if EPOCH[0] != e0:
         # something was compiled / inserted into a compile cache during this call (cold cache): compiled functions
         # may have been called outside the recorder (FA4's bwd calls a freshly compiled kernel directly) -> no plan

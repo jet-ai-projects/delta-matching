@@ -42,8 +42,12 @@ def kv2_launch(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=0, k
     dqc = (desc, carry_dk, carry_dv, q1): exact-carry chunk, see DmHd256Kv2 opt dqc; desc =
     int32 device tensor [Q0, n_t, cin, cout] (+ pad), carries fp32 (B, N, Hk, 256); the launch covers q tiles [Q0, q1)."""
     B, N, H, Dq = q8.shape
-    Hk = k8.shape[2]
-    assert Dq == D and N % 128 == 0 and H % Hk == 0
+    Bk, Nk, Hk, Dk = k8.shape
+    rectangular = N != Nk
+    assert Dq == Dk == D and B == Bk and H % Hk == 0 and k8.shape == v8.shape
+    assert N > 0 and Nk > 0 and N % 128 == Nk % 128 == 0
+    if rectangular and (causal or dqw is not None or dqc is not None or dbg & 2):
+        raise ValueError("Rectangular KV2 needs noncausal blocks without a dS workspace or quadratic debug dumps")
     dev = q8.device
     causal = bool(causal)
     f8 = torch.float8_e4m3fn
@@ -51,10 +55,10 @@ def kv2_launch(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=0, k
     tt = lambda x: x.view(f8).permute(3, 1, 2, 0)       # (B, N, h, D) -> (D, N, h, B)  MN-major  # noqa: E731
     if out is not None:      # (dk, dv) contiguous batch slices of the caller's outputs
         dk, dv = out
-        assert dk.shape == (B, N, Hk, D) and dk.is_contiguous() and dv.shape == dk.shape and dv.is_contiguous()
+        assert dk.shape == (B, Nk, Hk, D) and dk.is_contiguous() and dv.shape == dk.shape and dv.is_contiguous()
     else:
-        dk = torch.empty(B, N, Hk, D, device=dev, dtype=torch.bfloat16)
-        dv = torch.empty(B, N, Hk, D, device=dev, dtype=torch.bfloat16)
+        dk = torch.empty(B, Nk, Hk, D, device=dev, dtype=torch.bfloat16)
+        dv = torch.empty(B, Nk, Hk, D, device=dev, dtype=torch.bfloat16)
     L = B * H
     big = dbg & 2
     if big or dbg & 24:
@@ -84,8 +88,8 @@ def kv2_launch(q8, qs, k8, ks, v8, vs, do8, dos, lse, delta, causal, *, dbg=0, k
     ten = [p(k8), p(v8), p(q8), p(do8), tt(q8), tt(do8), qs, ks, vs, dos, lse, delta, dk, dv, dump, cp_, cs_, sbp, sbs, hh]
     lds = [1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2, 2, 2, 2]
     kd = dbg & 26
-    key = ("kv2", causal, kd, knob, ot)
-    _mx._run(key, lambda: DmHd256Kv2(causal, kd, knob, ot), ten, lds, [nt_arg, H, Hk])
+    key = ("kv2", causal, kd, knob, ot) + (("rect",) if rectangular else ())
+    _mx._run(key, lambda: DmHd256Kv2(causal, kd, knob, ot, rectangular=rectangular), ten, lds, [nt_arg, H, Hk])
     extra = dict(dump=dump, codesP=cp_, codesS=cs_, sbP=sbp, sbS=sbs, hash=hh)
     return dk, dv, extra
 

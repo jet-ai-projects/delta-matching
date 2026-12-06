@@ -137,6 +137,8 @@ struct DeltaV4N {
         int const* unit_tab;
         int nunits;
         int num_heads;
+        float* ptr_masspart;
+        int part_row_start, part_rows;
     };
 
     CUTLASS_DEVICE
@@ -309,8 +311,8 @@ struct DeltaV4N {
                 fq8_v8s_g0[j] = params.ptr_v8s[fq8_bh_kv * params.nblk_k + kScalesPerNb * nbc];
                 fq8_v8s_g1[j] = params.ptr_v8s[fq8_bh_kv * params.nblk_k + kScalesPerNb * nbc + (kScalesPerNb - 1)];
                 fq8_part_h0[j] = params.ptr_dltpart
-                    + ((int64_t(fq8_bh) * params.nbn + nbc) * 2 + 0) * int64_t(seqlen_q);
-                fq8_part_h1[j] = fq8_part_h0[j] + int64_t(seqlen_q);
+                    + (int64_t(fq8_bh) * params.nbn + nbc) * 2 * params.part_rows;
+                fq8_part_h1[j] = fq8_part_h0[j] + params.part_rows;
             }
             float const* fq8_q8s_base = params.ptr_q8s + fq8_bh * params.nblk_q;
             float const* fq8_do8s_base = params.ptr_do8s + fq8_bh * params.nblk_q;
@@ -369,8 +371,25 @@ struct DeltaV4N {
                     a1 = flash::Allreduce<4>::run(a1, fq8_sum_op);
                     if ((wtid & 3) == 0 && nb_valid[j]) {
                         int const fq8_row = mi == 0 ? row0 : row1;
-                        fq8_part_h0[j][m_block * kBlockM + fq8_row] = a0 * kFq8MoInv;
-                        fq8_part_h1[j][m_block * kBlockM + fq8_row] = a1 * kFq8MoInv;
+                        int const row = m_block * kBlockM + fq8_row - params.part_row_start;
+                        fq8_part_h0[j][row] = a0 * kFq8MoInv;
+                        fq8_part_h1[j][row] = a1 * kFq8MoInv;
+                    }
+                    if (params.ptr_masspart != nullptr) {
+                        float p0 = 0.f, p1 = 0.f;
+                        #pragma unroll
+                        for (int ni = 0; ni < 8; ++ni) {
+                            p0 += scores(mi, ni);
+                            p1 += scores(mi, ni + 8);
+                        }
+                        p0 = flash::Allreduce<4>::run(p0, fq8_sum_op);
+                        p1 = flash::Allreduce<4>::run(p1, fq8_sum_op);
+                        if ((wtid & 3) == 0 && nb_valid[j]) {
+                            int const row = m_block * kBlockM + (mi == 0 ? row0 : row1) - params.part_row_start;
+                            int64_t const offset = (int64_t(fq8_bh) * params.nbn + nb_base + j) * 2 * params.part_rows + row;
+                            params.ptr_masspart[offset] = p0 * kFq8MoInv;
+                            params.ptr_masspart[offset + params.part_rows] = p1 * kFq8MoInv;
+                        }
                     }
                 }
             };

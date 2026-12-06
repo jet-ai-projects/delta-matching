@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "delta-matching"
 version = "0.1.0"
-description = "fp8 attention for training with the Delta-Matching backward (Hopper, CUTLASS/CuTe): a flash-attention-style drop-in"
+description = "FP8 attention for training with Delta-Matching on NVIDIA Hopper and Blackwell"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ dependencies = ["torch>=2.12", "triton>=3.2", "numpy"]
 test = ["pytest"]
 
 [tool.setuptools]
-packages = ["delta_matching"]
+packages = ["delta_matching", "delta_matching.sm100"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

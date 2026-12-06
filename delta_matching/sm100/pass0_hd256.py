@@ -1,5 +1,5 @@
 """Host entry of the hd256 matched-delta pass 0, MXFP8.
-Same plumbing as pass0.py (FA4 _flash_attn_fwd with the kernel class swapped); hd128's pass0.py is untouched.
+Uses the FA4 forward dispatch bound to the native hd256 pass-0 kernel.
 
 dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal) -> delta (B, H, N) fp32, MXFP8 (sm100-mx-d256) contract:
   q8 / do8 (B, N, H, 256) e4m3, qs / dos (B, H, N/32) fp32;  k8 / v8 (B, N, Hk, 256) e4m3, ks / vs (B, Hk, N/32) fp32;
@@ -15,6 +15,7 @@ from flash_attn.cute import cache_utils
 
 from .dm_pass0_hd256_sm100 import DMPass0Hd256Sm100
 from .compile_cache_sm100 import fingerprint
+from .fa4_dispatch import bind_fa4_forward
 from . import launch_cache_sm100
 
 D = 256
@@ -52,13 +53,21 @@ def variant_for() -> str:
     return BASE_VARIANT + "+dnd"
 
 
-def dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal: bool, exp_variant: str | None = None):
-    B, N, H, Dq = q8.shape
-    assert Dq == D and k8.shape[-1] == D and v8.shape[-1] == D and do8.shape == q8.shape and N % 128 == 0
-    assert qs.shape == (B, H, N // 32) and dos.shape == (B, H, N // 32), "Q / dO: one pow2 scale per 32 rows (MXFP8)"
-    assert ks.shape == (B, k8.shape[2], N // 32) and vs.shape == ks.shape, "K / V: one pow2 scale per 32 keys (MXFP8)"
+def dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal: bool, exp_variant: str | None = None,
+                   *, return_parts: bool = False):
+    """Return delta, or its additive (numerator, denominator) in the supplied LSE basis."""
+    B, Nq, H, Dq = q8.shape
+    Bk, Nk, Hk, Dk = k8.shape
+    assert Dq == Dk == D and Bk == B and k8.shape == v8.shape and do8.shape == q8.shape
+    assert Nq > 0 and Nk > 0 and Nq % 128 == Nk % 128 == 0
+    assert not causal or Nq == Nk, "hd256 native causal pass 0 requires equal Q and K lengths"
+    assert lse.shape == (B, H, Nq)
+    assert qs.shape == (B, H, Nq // 32) and dos.shape == qs.shape, "Q / dO: one pow2 scale per 32 rows (MXFP8)"
+    assert ks.shape == (B, Hk, Nk // 32) and vs.shape == ks.shape, "K / V: one pow2 scale per 32 keys (MXFP8)"
     if exp_variant is None:
         exp_variant = variant_for()
+    if return_parts:
+        exp_variant += "+ndout"
     over = dict(FORCE)
     if "+kv3" in exp_variant:   # E4: K/V ring depth 3 (224 KiB raw SMEM); variant token is host-only
         over["kv_stage"] = 3
@@ -66,16 +75,18 @@ def dm_delta_hd256(q8, qs, k8, ks, v8, vs, do8, dos, lse, causal: bool, exp_vari
            _aux(do8.contiguous().view(torch.uint8), 3), _aux(lse.contiguous(), 2)]
     names = ["qs", "ks", "vs", "dos", "do8", "lse"]
     inp = dict(q8=q8, k8=k8, v8=v8, **{n: t for n, t in zip(names, aux)})
-    return launch_cache_sm100.call("pass0_hd256", inp, (bool(causal), exp_variant, repr(sorted(over.items()))),
-                         lambda: _slow(q8, k8, v8, aux, causal, over, exp_variant), cmp=[1])[1]
+    result = launch_cache_sm100.call(
+        "pass0_hd256", inp, (bool(causal), exp_variant, repr(sorted(over.items()))),
+        lambda: _slow(q8, k8, v8, aux, causal, over, exp_variant, return_parts),
+        cmp=[1, 2, 3] if return_parts else [1],
+    )
+    return (result[2], result[3]) if return_parts else result[1]
 
 
 LAST_CFG = {}
 
 
-def _slow(q8, k8, v8, aux, causal, over, exp_variant):
-    orig = (fi.FlashAttentionForwardSm100, fi._flash_attn_fwd.compile_cache, fi.select_fwd_config)
-
+def _slow(q8, k8, v8, aux, causal, over, exp_variant, return_parts):
     def select(inputs):
         try:
             mk = (inputs, exp_variant, tuple(sorted((k, repr(v)) for k, v in over.items())))
@@ -84,7 +95,7 @@ def _slow(q8, k8, v8, aux, causal, over, exp_variant):
             mk, hit = None, None
         if hit is not None:
             return hit
-        cfg = orig[2](inputs)
+        cfg = fi.select_fwd_config(inputs)
         cfg = dataclasses.replace(cfg, **{k: v for k, v in over.items() if hasattr(cfg, k)})
         cfg = dataclasses.replace(cfg, registers=dataclasses.replace(cfg.registers, **REGS_TL))
         LAST_CFG["cfg"] = cfg
@@ -92,14 +103,14 @@ def _slow(q8, k8, v8, aux, causal, over, exp_variant):
             _SEL_MEMO[mk] = cfg
         return cfg
 
+    parts = tuple(_aux(torch.empty_like(aux[5]), 2) for _ in range(2)) if return_parts else ()
     with _LOCK:
         cls, cache = _variant(exp_variant)
-        fi.FlashAttentionForwardSm100 = cls
-        fi._flash_attn_fwd.compile_cache = launch_cache_sm100.RecCache(cache)
-        fi.select_fwd_config = select
-        try:
-            o_unused, delta, *_ = fi._flash_attn_fwd(q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
-                                                     pack_gqa=False, aux_tensors=aux)
-        finally:
-            fi.FlashAttentionForwardSm100, fi._flash_attn_fwd.compile_cache, fi.select_fwd_config = orig
-    return (o_unused, delta)
+        forward = bind_fa4_forward(
+            launch_cache_sm100.RecCache(cache),
+            FlashAttentionForwardSm100=cls,
+            select_fwd_config=select,
+        )
+        o_unused, delta, *_ = forward(q8, k8, v8, softmax_scale=1.0, causal=causal, return_lse=True,
+                                     pack_gqa=False, aux_tensors=[*aux, *parts])
+    return (o_unused, delta, *parts)

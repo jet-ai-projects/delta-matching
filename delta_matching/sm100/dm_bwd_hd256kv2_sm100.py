@@ -188,7 +188,7 @@ class DmHd256Kv2:
         else:
             mbar_wait_parity_cluster(mbar, ph)
 
-    def __init__(self, causal: bool, dbg: int = 0, knob: str = "", opts=None):
+    def __init__(self, causal: bool, dbg: int = 0, knob: str = "", opts=None, rectangular: bool = False):
         self.opts = tuple(sorted((self.DEFAULT_OPTS if opts is None else opts).replace(",", " ").split()))
         assert all(o in self.OPTS for o in self.opts), self.opts
         assert not (("dqw" in self.opts or "dqt" in self.opts) and (int(dbg) & 2)), "dqw/dqt reuse the dbg-2 codes slots"
@@ -202,6 +202,8 @@ class DmHd256Kv2:
         assert "dqt" not in self.opts or "rly" in self.opts
         self.wsp = "dqw" in self.opts or "dqt" in self.opts
         self.dqc = "dqc" in self.opts
+        self.rectangular = bool(rectangular)
+        assert not self.rectangular or not (self.causal or self.wsp or self.dqc or self.dbg & 2)
         assert not (self.dbg & 16 and self.dbg & 8), "dbg 16 (identity) and 8 (lockstep) share mHash"
         assert not self.dqc or ("dqt" in self.opts and (self.dbg & ~16) == 0)
         self.threads = 384
@@ -309,10 +311,11 @@ class DmHd256Kv2:
             sCP: cute.struct.Align[cute.struct.MemRange[F8, cute.cosize(c_l)], 1024]
             sCS: cute.struct.Align[cute.struct.MemRange[F8, cute.cosize(c_l)], 1024]
         self.SS = SS
+        n_k_tiles = cute.size(mK.shape[0]) // 128 if const_expr(self.rectangular) else n_t
         self.kernel(mma_s, mma_o, tma_K, tK, tma_V, tV, tma_Q, tQ, tma_dO, tdO, tma_Qd, tQd, tma_dOd, tdOd,
                     a_l, b_l, c_l, t_l, mQs, mKs, mVs, mdOs, mLse, mDelta, mdK, mdV, mDump, mCodesP, mCodesS,
                     mSBP, mSBS, mHash, n_t, H, Hk).launch(
-            grid=[2 * n_t, Hk, cute.size(mK, mode=[3])], block=[self.threads, 1, 1], cluster=[2, 1, 1],
+            grid=[2 * n_k_tiles, Hk, cute.size(mK, mode=[3])], block=[self.threads, 1, 1], cluster=[2, 1, 1],
             smem=SS.size_in_bytes(), stream=stream)
 
     @cute.kernel
@@ -913,7 +916,8 @@ class DmHd256Kv2:
                 else:
                     self._epi_bf16(tb, mdK, mdV, b, key, hx, Hk, N, qd, hf)
             else:
-                self._epi_bf16(tb, mdK, mdV, b, key, hx, Hk, N, qd, hf)
+                n_keys = cute.arch.grid_dim()[0] // 2 * 128 if const_expr(self.rectangular) else N
+                self._epi_bf16(tb, mdK, mdV, b, key, hx, Hk, n_keys, qd, hf)
             tc_fence_before()
             if const_expr(self.kn == "fin" and self.unsafe):
                 mbar_wait_parity(F_F, Int32(0))  # UNSAFE: dK / dV were read before the final commit
