@@ -2,6 +2,27 @@
 #pragma once
 #include "flash.h"
 
+struct Fp8BwdTwoAxis {
+    int query_begin;
+    int query_count;
+    float* dk;
+    float* dv;
+    float* bases;
+    void const* panel_kt;
+};
+
+struct Fp8BwdQueryBand {
+    int begin;
+    int count;
+    int key_tiles;
+    float* dk;
+    float* dv;
+    float* dk_max;
+    int key_begin;
+    float* dq_unscaled;
+    float* dq_psi_max;
+};
+
 struct Flash_bwd_fp8_params : public Flash_bwd_params {
     void const* qt_ptr;
     void const* kt_ptr;
@@ -55,6 +76,13 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     int64_t dqa_row_stride, dqa_head_stride;
     int dq_acc_mode;
     bool kv_psi_only;  // Keep the realized tile scales, skip dS stores and pass 2.
+    // D256 key-band workspace. Zero tile count selects the existing unbanded path.
+    int ds_key_tile_begin;
+    int ds_key_tile_count;
+    float* dq_band_carry;
+    float* dq_band_psi_max;
+    Fp8BwdTwoAxis panel;
+    Fp8BwdQueryBand query_band;
 };
 
 // ## FQ8: fwd params extension (per-block scales).

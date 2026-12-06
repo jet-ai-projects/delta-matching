@@ -167,7 +167,7 @@ def _matched_delta(backend, state, steps, lse_rows, cache, stats, stale):
     return delta, saved
 
 
-def _block_gradients(backend, state, payload, shape, lse_rows, delta_rows, *, defer_dq=False):
+def _block_gradients(backend, state, payload, shape, lse_rows, delta_rows, *, defer_dq=False, dq_sink=None):
     q_start, k_end, causal = shape
     back = bool(q_start)
     slices = q_start, k_end, causal, lse_rows[back]
@@ -175,6 +175,8 @@ def _block_gradients(backend, state, payload, shape, lse_rows, delta_rows, *, de
         return backend.backward_step(state, payload, *slices)
     if defer_dq:
         return backend.backward_step(state, payload, *slices, delta_rows[back], defer_dq=True)
+    if dq_sink is not None:
+        return backend.backward_step(state, payload, *slices, delta_rows[back], dq_sink=dq_sink)
     return backend.backward_step(state, payload, *slices, delta_rows[back])
 
 
@@ -185,13 +187,19 @@ def _flat_gradient_slot(dk, dv):
 
 
 def _backward(backend, state, steps, ring, lse_rows, delta_rows, stats, *,
-              defer_dq=False, final_dtypes=None, flat_grad=False):
+              defer_dq=False, final_dtypes=None, flat_grad=False, direct_dq=False):
     incoming, grad_work, recv_grad = None, None, None
     defer_dq = defer_dq and ring.size > 1
+    direct_dq = direct_dq and ring.size > 1
+    if direct_dq and (defer_dq or delta_rows is None):
+        raise ValueError("Direct dQ accumulation requires synchronous matched backward")
     for step, payload, q_start, k_end, causal in steps:
+        dq_sink = None
+        if direct_dq and step:
+            dq_sink = dq_back if q_start else (dq_front, dq_back)
         gradients = _block_gradients(
             backend, state, payload, (q_start, k_end, causal), lse_rows, delta_rows,
-            defer_dq=defer_dq,
+            defer_dq=defer_dq, dq_sink=dq_sink,
         )
         dq_step, dk_step, dv_step = gradients[:3]
 
@@ -199,7 +207,12 @@ def _backward(backend, state, steps, ring, lse_rows, delta_rows, stats, *,
             return dq_step, dk_step, dv_step
 
         if step == 0:
-            if not defer_dq:
+            if direct_dq:
+                block = dq_step.shape[1] // 2
+                front_dtype = torch.float32 if ring.rank else torch.bfloat16
+                dq_front = dq_step[:, :block].to(front_dtype, copy=True, memory_format=torch.contiguous_format)
+                dq_back = dq_step[:, block:].to(torch.float32, memory_format=torch.contiguous_format)
+            elif not defer_dq:
                 dq = dq_step.float().contiguous()
             if flat_grad:
                 grad, grad_views = _flat_gradient_slot(dk_step, dv_step)
@@ -212,7 +225,7 @@ def _backward(backend, state, steps, ring, lse_rows, delta_rows, stats, *,
             _count(stats, "backward_grad_bytes_sent", ring.size * _wire_bytes(grad))
             _count(stats, "backward_grad_messages_sent", ring.size * len(grad))
         else:
-            if not defer_dq:
+            if not (defer_dq or direct_dq):
                 dq[:, q_start:] += dq_step
             _wait(grad_work)
             recv_grad, grad = grad, incoming
@@ -246,7 +259,14 @@ def _backward(backend, state, steps, ring, lse_rows, delta_rows, stats, *,
                 dq[:, q_start:] += dq_step
         # The accumulators own all of this block's contributions. Release the
         # partial outputs before allocating the next block's gradients.
-        del gradients, dq_step, dk_step, dv_step
+        del gradients, dq_step, dk_step, dv_step, dq_sink
+        if direct_dq and step and step == ring.rank:
+            # The remaining zigzag hops contribute only to the back half.
+            dq_front = dq_front.bfloat16()
 
     _wait(grad_work)
+    if direct_dq:
+        dq = dq_front.new_empty((dq_front.shape[0], block * 2, *dq_front.shape[2:]))
+        dq[:, :block].copy_(dq_front)
+        dq[:, block:].copy_(dq_back)
     return dq, *(recv_views if flat_grad else incoming)

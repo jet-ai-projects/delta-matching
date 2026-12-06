@@ -22,6 +22,7 @@
 #include "softmax.h"
 #include "utils.h"
 #include "copy_sm90_bulk_reduce.hpp"
+#include "flash_bwd_fp8_params.h"
 
 // ## FP11-M16 lever macros (the build passes them explicitly; 0 = the M10 code path).
 // ## FP11-M16 ER: release the RAW Q / dO stages right after the S / dP gemms
@@ -92,7 +93,7 @@ template <int Stages, int Stages_dO, int Stages_dS, class ClusterShape_, class T
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-        bool Mma_dP_is_RS=false, bool DeltaPass0_=false>
+        bool Mma_dP_is_RS=false, bool DeltaPass0_=false, bool TwoAxis_=false, bool PackedExchange=false>
 struct CollectiveMainloopBwdSm90Fp8V10 {
     // ## FQ8 (fa3fp8): the 7/7-fp8 d256 bwd on FA3's schedule.  Element is e4m3;
     // every transposed operand that bf16 read as an MN-major stride-view becomes a
@@ -145,6 +146,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
     static constexpr bool Has_softcap = Has_softcap_;
     static constexpr bool Varlen = Varlen_;
     static constexpr bool DeltaPass0 = DeltaPass0_;
+    static constexpr bool TwoAxis = TwoAxis_;
+    static_assert(!TwoAxis || (!DeltaPass0 && FA3FP11_M17_GT && get<2>(TileShape_MNK{}) == 256));
     static constexpr int kAbl = FA3FP11_ABL;   // M16 timing ablations (0 in every shipped build)
 
     static constexpr bool SdP_swapAB = SdP_swapAB_;
@@ -634,6 +637,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rowsabs;   // [BH, nbn, 2, N] fp32 (sum |dS|)
         unsigned int* const ptr_dbg_cks;  // [2, BH, nbm, nbn] u32 (XOR of P~ / dP~ fragment bits)
         bool const kv_psi_only;
+        int const ds_key_tile_begin;
+        Fp8BwdTwoAxis const panel{};
     };
 
     // Device side kernel params
@@ -687,6 +692,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
         bool const kv_psi_only;
+        int const ds_key_tile_begin;
+        Fp8BwdTwoAxis const panel{};
     };
 
     static Params
@@ -771,7 +778,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 tma_store_dS8, args.ptr_psi, args.nbm, args.nbn,
                 args.ptr_dltpart, args.ptr_dbg_rows, args.ptr_dbg_rowsabs,
-                args.ptr_dbg_cks, args.kv_psi_only};
+                args.ptr_dbg_cks, args.kv_psi_only, args.ds_key_tile_begin, args.panel};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -996,7 +1003,11 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
-        if constexpr (Is_causal || Is_local || Varlen) {
+        if constexpr (TwoAxis) {
+            m_block_min = max(m_block_min, params.panel.query_begin);
+            m_block_max = min(m_block_max, params.panel.query_begin + params.panel.query_count);
+        }
+        if constexpr (Is_causal || Is_local || Varlen || TwoAxis) {
             if (m_block_max <= m_block_min) {
                 scheduler_prefetch();
                 return;
@@ -1440,8 +1451,15 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left,
             params.window_size_right, 0 /*sink_token_length*/);
-        // It's possible to have m_block_max <= m_block_min. Exit early
-        if constexpr (Is_causal || Is_local || Varlen) {
+        int const query_base = TwoAxis ? params.panel.query_begin : 0;
+        bool const resume = TwoAxis && m_block_min < query_base;
+        bool const final_query_panel = !TwoAxis ||
+            query_base + params.panel.query_count >= m_block_max;
+        if constexpr (TwoAxis) {
+            m_block_min = max(m_block_min, query_base);
+            m_block_max = min(m_block_max, query_base + params.panel.query_count);
+        }
+        if constexpr (Is_causal || Is_local || Varlen || TwoAxis) {
             if (m_block_max <= m_block_min) { return false; }
         }
 
@@ -1509,6 +1527,27 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         Tensor tScS_fq8 = thread_mma_SdP.partition_C(cS_fq8);
         Tensor tScS_rc = make_tensor(tScS_fq8.data(),
             flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tScS_fq8.layout()));
+
+        // A score C word contains n0,n1 for m and m+8. The
+        // XOR-4 partner has the neighboring query row and the same keys.
+        // Under pi_m the four query codes are contiguous. Assign n0 to
+        // the even-query lane and n1 to the odd-query lane.
+        auto packed_transpose = [&](auto const& bytes, auto dst) {
+            auto words = cute::recast<uint32_t>(bytes);
+            static_assert(decltype(size(words))::value == 4);
+            unsigned const odd_row = (thread_idx >> 2) & 1;
+            unsigned const selector = odd_row ? 0x3715 : 0x6240;
+            #pragma unroll
+            for (int word = 0; word < 4; ++word) {
+                uint32_t const own = words(word);
+                uint32_t const peer = __shfl_xor_sync(0xffffffff, own, 4);
+                auto coord = tScS_fq8(4 * word);
+                int const row = int(get<0>(coord)) & ~1;
+                int const key = int(get<1>(coord)) + odd_row;
+                auto* target = reinterpret_cast<uint32_t*>(&dst(key, fq8_pi_m(row), _0{}));
+                *target = __byte_perm(own, peer, selector);
+            }
+        };
 
         R2STiledCopydQaccum r2s_tiled_copy_dQaccum;
         auto r2s_thr_copy_dQaccum = r2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
@@ -1712,7 +1751,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float const* fq8_q8s_base = params.ptr_q8s + fq8_bh * params.nblk_q;
         float const* fq8_do8s_base = params.ptr_do8s + fq8_bh * params.nblk_q;
         // PSIROW: this CTA's psi column (bh, :, n_block); tile m_block's entry is m_block * nbn further.
-        float* const fq8_psi_row = params.ptr_psi + int64_t(fq8_bh) * params.nbm * params.nbn + n_block;
+        float* const fq8_psi_row = params.ptr_psi + int64_t(fq8_bh) * params.nbm * params.nbn + (n_block - params.ds_key_tile_begin);
         // ## FQ8-V9: software-pipeline the per-m-block scale loads (global
         // scalar fetches were a top long-scoreboard source).
         // ## Delta-Matching-128: the Q/dO scale block index of an m-block (m-block at d256; m-block / 2 at hd128).
@@ -1741,6 +1780,28 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // M2/M3's, so the psi field and dS' codes pass 2 consumes are
         // byte-identical (the M4 dq-bitwise guarantee).
         float fq8_g_max = 0.0f;
+        int64_t carry_index = 0;
+        if constexpr (TwoAxis) {
+            carry_index = int64_t(fq8_bh) * params.nbn + n_block - params.ds_key_tile_begin;
+            if (resume) {
+                auto const* dk_saved = reinterpret_cast<float4 const*>(params.panel.dk)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                auto const* dv_saved = reinterpret_cast<float4 const*>(params.panel.dv)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                #pragma unroll
+                for (int g = 0; g < 16; ++g) {
+                    int const slot = g * NumMmaThreads;
+                    float4 const dk = dk_saved[slot];
+                    tdKrdK(4 * g + 0) = dk.x; tdKrdK(4 * g + 1) = dk.y;
+                    tdKrdK(4 * g + 2) = dk.z; tdKrdK(4 * g + 3) = dk.w;
+                    fq8_dv4[slot] = dv_saved[slot];
+                }
+                auto const bases = reinterpret_cast<float2 const*>(params.panel.bases)
+                    [carry_index * NumMmaWarpGroups + warp_group_idx];
+                fq8_g_max = bases.x;
+                fq8_f_prev = bases.y;
+            }
+        }
         float* fq8_psired = shared_storage.pipelines.smem_psired.data();
         static constexpr float kFq8MoE = 8.0f;          // log2(2^8)
         static constexpr float kFq8MoInv = 1.0f / 256.0f;
@@ -1972,12 +2033,16 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             Tensor sPt_cur = fq8_sPt_par(m_block);
             if constexpr (!(kAbl & 4)) {
             Tensor sPt_cur_pi = cute::as_position_independent_swizzle_tensor(sPt_cur);
-            #pragma unroll
-            for (int mi = 0; mi < size<0>(rP_rc); ++mi) {
+            if constexpr (PackedExchange) {
+                packed_transpose(rP, sPt_cur_pi);
+            } else {
                 #pragma unroll
-                for (int ni = 0; ni < size<1>(rP_rc); ++ni) {
-                    auto crd = tScS_rc(mi, ni);
-                    sPt_cur_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rP_rc(mi, ni);
+                for (int mi = 0; mi < size<0>(rP_rc); ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(rP_rc); ++ni) {
+                        auto crd = tScS_rc(mi, ni);
+                        sPt_cur_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rP_rc(mi, ni);
+                    }
                 }
             }
             }
@@ -2108,10 +2173,15 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                         uint16_t(rdS_rc(mi, ni).storage)
                         | (uint16_t(rdS_rc(mi, ni + 1).storage) << 8);
                     sdS16_pi(get<0>(crd), get<1>(crd) / 2, _0{}) = fq8_pack;
-                    auto crd1 = tScS_rc(mi, ni + 1);
-                    sdSt_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rdS_rc(mi, ni);
-                    sdSt_pi(get<1>(crd1), fq8_pi_m(get<0>(crd1)), _0{}) = rdS_rc(mi, ni + 1);
+                    if constexpr (!PackedExchange) {
+                        auto crd1 = tScS_rc(mi, ni + 1);
+                        sdSt_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rdS_rc(mi, ni);
+                        sdSt_pi(get<1>(crd1), fq8_pi_m(get<0>(crd1)), _0{}) = rdS_rc(mi, ni + 1);
+                    }
                 }
+            }
+            if constexpr (PackedExchange) {
+                packed_transpose(rdS, sdSt_pi);
             }
             }   // kAbl & 4 (exchange stores)
 
@@ -2143,7 +2213,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                         Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                             make_shape(Int<kBlockM>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                        params.num_batch * get<2>(params.shape_Q)));
-                        Tensor gdS8 = mdS8(_, _, n_block, m_block, fq8_bh);
+                        Tensor gdS8 = mdS8(_, _, n_block - params.ds_key_tile_begin, m_block - query_base, fq8_bh);
                         auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                         Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                         Tensor tdS8g = blk_tma_dS8.partition_D(gdS8);
@@ -2152,7 +2222,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     }
                     // PSISTG: this tile's psi for pass 2 (0.0f = the FP11-F2 zero-tile sentinel), same value, stored next to the
                     // dS' tile store instead of between the exchange stores before the PdS barrier.
-                    if (thread_idx == 0) { fq8_psi_row[int64_t(m_block) * params.nbn] = fq8_tile_zero ? 0.0f : fq8_psi; }
+                    if (thread_idx == 0) { fq8_psi_row[int64_t(m_block - query_base) * params.nbn] = fq8_tile_zero ? 0.0f : fq8_psi; }
                     // ## FP11-M4: in-window dV rescale = the v10 sequence
                     // VERBATIM (the window fragment was re-zeroed at the last
                     // boundary, so a window's first tile rescales exact
@@ -2437,7 +2507,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 float const fq8_psi = fmaxf(fq8_psi_raw, fq8_g_max * (256.0f * 1e-8f) / fq8_q8sc);
                 float const fq8_psi_inv = fq8_tile_zero ? 0.0f : 1.0f / fq8_psi;
                 if (thread_idx == 0) {
-                    params.ptr_psi[(int64_t(fq8_bh) * params.nbm + m64) * params.nbn + n_block]
+                    params.ptr_psi[(int64_t(fq8_bh) * params.nbm + m64 - query_base) * params.nbn + n_block - params.ds_key_tile_begin]
                         = fq8_tile_zero ? 0.0f : fq8_psi;
                 }
                 Tensor rP = make_tensor_like<Element>(tSrS);
@@ -2478,7 +2548,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                         make_shape(Int<kBlockMh>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                    params.num_batch * get<2>(params.shape_Q)));
-                    Tensor gdS8 = mdS8(_, _, n_block, m64, fq8_bh);
+                    Tensor gdS8 = mdS8(_, _, n_block - params.ds_key_tile_begin, m64 - query_base, fq8_bh);
                     auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                     Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                     Tensor tdS8g = blk_tma_dS8.partition_D(gdS8);
@@ -2594,6 +2664,28 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // (kernel exit must not race the bulk store; non-issuing threads
         // return immediately).
         cute::tma_store_wait<0>();
+        if constexpr (TwoAxis) {
+            if (!final_query_panel) {
+                auto* dk_saved = reinterpret_cast<float4*>(params.panel.dk)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                auto* dv_saved = reinterpret_cast<float4*>(params.panel.dv)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                #pragma unroll
+                for (int g = 0; g < 16; ++g) {
+                    int const slot = g * NumMmaThreads;
+                    dk_saved[slot] = make_float4(tdKrdK(4 * g + 0), tdKrdK(4 * g + 1),
+                                                 tdKrdK(4 * g + 2), tdKrdK(4 * g + 3));
+                    dv_saved[slot] = fq8_dv4[slot];
+                }
+                if (thread_idx % cutlass::NumThreadsPerWarpGroup == 0) {
+                    reinterpret_cast<float2*>(params.panel.bases)
+                        [carry_index * NumMmaWarpGroups + warp_group_idx] = make_float2(fq8_g_max, fq8_f_prev);
+                }
+                if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }
+                ++work_idx;
+                return true;
+            }
+        }
 
         // ## FP11-M4: the persistent accumulators already hold TRUE-unit
         // gradients (dK: each tile's g basis folded at its per-tile fold;

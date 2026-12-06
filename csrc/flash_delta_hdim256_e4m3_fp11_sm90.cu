@@ -2,6 +2,10 @@
 // (pass 0 = DeltaPass0 mainloop + pass 0.5 reduce; fp11_delta.h).
 #include "dm_flagset.h"   // stops a build outside the release flag set
 #include "fp11_delta.h"
+#include "fp11_delta_d256_row.h"
+
+template void run_flash_delta_d256_row<true>(Flash_bwd_fp8_params& params, cudaStream_t stream);
+template void run_flash_delta_d256_row<false>(Flash_bwd_fp8_params& params, cudaStream_t stream);
 
 template void run_flash_delta_fp11_d256<true>(Flash_bwd_fp8_params &params, cudaStream_t stream);
 template void run_flash_delta_fp11_d256<false>(Flash_bwd_fp8_params &params, cudaStream_t stream);

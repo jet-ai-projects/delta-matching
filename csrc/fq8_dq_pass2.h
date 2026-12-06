@@ -203,6 +203,12 @@ struct P2Params {
     float* dq_acc;
     int64_t dqa_row_stride, dqa_head_stride;
     int dq_acc_mode;
+    int key_tile_begin;
+    int total_key_tiles;
+    int query_tile_begin;
+    int total_query_tiles;
+    float* band_carry;
+    float* band_psi_max;
 };
 
 // fp32 a + b, round-to-nearest, denormals kept (the library builds with --use_fast_math, whose FTZ adds would differ
@@ -213,7 +219,7 @@ __device__ __forceinline__ float add_rn_noftz(float a, float b) {
     return r;
 }
 
-template <bool Is_causal>
+template <bool Is_causal, bool Banded = false, bool TwoAxis = false>
 __global__ void __launch_bounds__(kThreads, 1)
 fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     extern __shared__ char smem_raw[];
@@ -223,11 +229,21 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     int const wg = __shfl_sync(0xffffffff, int(threadIdx.x) / 128, 0);
     int const mb = mb0 + wg;
     bool const wg_valid = mb < params.nbm;
-    int const mb_last = min(mb0 + kWG - 1, params.nbm - 1);
+    int const query_base = TwoAxis ? params.query_tile_begin : 0;
+    int const mb_abs = query_base + mb;
+    int const mb_last = query_base + min(mb0 + kWG - 1, params.nbm - 1);
     int const bh = blockIdx.y;
     // nb_end: this warpgroup's tile count; nb_cta: the CTA's (the shared loop trip count, uniform over the CTA).
-    int const nb_end = !wg_valid ? 0 : (Is_causal ? (mb + 1) : params.nbn);
-    int const nb_cta = Is_causal ? (mb_last + 1) : params.nbn;
+    int const start = Banded ? params.key_tile_begin : 0;
+    int const nb_end = !wg_valid ? 0 : Is_causal
+        ? (Banded ? max(0, min(params.nbn, mb_abs + 1 - start)) : mb + 1)
+        : params.nbn;
+    int const nb_cta = Is_causal
+        ? (Banded ? max(0, min(params.nbn, mb_last + 1 - start)) : mb_last + 1)
+        : params.nbn;
+    if constexpr (Banded) {
+        if (nb_cta == 0) { return; }
+    }
     int const tid = threadIdx.x % 128;     // thread index inside the warpgroup (the single-warpgroup kernel's tid)
     int const ctid = threadIdx.x;
 
@@ -259,21 +275,21 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
             #pragma unroll
             for (int w = 0; w < kWG; ++w) {
                 int const mbw = mb0 + w;
-                na += (mbw < params.nbm && (!Is_causal || tile <= mbw)) ? 1 : 0;
+                na += (mbw < params.nbm && (!Is_causal || start + tile <= mbw + query_base)) ? 1 : 0;
             }
             shared.full_bar[s].arrive_and_expect_tx(kTxBytesB + na * kTxBytesA);
             auto& bar = reinterpret_cast<uint64_t&>(shared.full_bar[s]);
             #pragma unroll
             for (int w = 0; w < kWG; ++w) {
                 int const mbw = mb0 + w;
-                if (mbw < params.nbm && (!Is_causal || tile <= mbw)) {
+                if (mbw < params.nbm && (!Is_causal || start + tile <= mbw + query_base)) {
                     Tensor sAw = make_tensor(make_smem_ptr(shared.smem_a.data() + w * cute::cosize_v<SmemLayoutA>), SmemLayoutA{});
                     Tensor tAgA = group_modes<0, 3>(blkA.partition_S(mA(_, _, _, mbw, bh)));   // (TMA, nbn)
                     Tensor tAsA = group_modes<0, 3>(blkA.partition_D(sAw));                     // (TMA, stages)
                     copy(params.tma_a.with(bar, 0 /*mcast*/), tAgA(_, tile), tAsA(_, s));
                 }
             }
-            copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, tile), tBsB(_, s));
+            copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, tile + (TwoAxis ? 0 : start)), tBsB(_, s));
         }
     };
     // P2D producer warp (wg == kWG): classified before any math-warpgroup smem tensor / fragment is built; it only
@@ -310,6 +326,11 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     float* const smem_dq = shared.smem_dq.data() + wg * (kBM * kDqPitch);
     constexpr int kAH = decltype(size(acc0))::value;   // 64 accumulators per thread per half
 
+    int64_t const row_tile_index = int64_t(bh) * params.total_query_tiles + mb_abs;
+    // An active warpgroup owns its persistent tile. A trailing inactive warpgroup
+    // still participates in shared TMA barriers and leaves previous output alone.
+    float* const carry_tile = Banded && nb_end > 0
+        ? params.band_carry + row_tile_index * kBM * kBD : nullptr;
     // ## FP11-M3: cooperative zero-init of the persistent dQ accumulator, before the pipeline warmup.  Each thread
     // zeroes exactly its own fragment-owned slots: every later access to these slots is by the writing thread itself.
     #pragma unroll
@@ -318,7 +339,10 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
         for (int i = 0; i < kAH; i += 2) {
             int const m = get<0>(tCcC(i));
             int const d = get<1>(tCcC(i)) + h * kBDH;
-            *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) = make_float2(0.0f, 0.0f);
+            *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) =
+                carry_tile && start > 0
+                    ? *reinterpret_cast<float2 const*>(carry_tile + m * kBD + d)
+                    : make_float2(0.0f, 0.0f);
         }
     }
     // FP11-M3 promote of one half: smem_dq(m, d) += acc(m, d) * scale (fp32 FMA, per-thread-owned slots).
@@ -367,6 +391,9 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     // 0's wgmma.
     float psi_w = 0.0f;
     float psi_max = 0.0f;
+    if constexpr (Banded) {
+        if (nb_end > 0 && start > 0) { psi_max = params.band_psi_max[row_tile_index]; }
+    }
     float psi_prom = 0.0f;   // pending promote scale (0.0f = none pending)
     // psi of tile nb is loaded one iteration early, so its load latency overlaps the barrier wait.
     float psi_pf = nb_end > 0 ? psi_row[0] : 0.0f;
@@ -426,6 +453,24 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     // window); apply final_scale = sm/256 ONLY.  A row whose every tile was
     // a sentinel/skip leaves smem_dq at its zero-init: dq is exactly zero.
     if (!wg_valid) { return; }
+    if constexpr (Banded) {
+        if (nb_end == 0) { return; }
+        int const end = Is_causal ? mb_abs + 1 : params.total_key_tiles;
+        if (start + nb_end < end) {
+            #pragma unroll
+            for (int h = 0; h < kNH; ++h) {
+                #pragma unroll
+                for (int i = 0; i < kAH; i += 2) {
+                    int const m = get<0>(tCcC(i));
+                    int const d = get<1>(tCcC(i)) + h * kBDH;
+                    *reinterpret_cast<float2*>(carry_tile + m * kBD + d) =
+                        *reinterpret_cast<float2 const*>(&smem_dq[m * kDqPitch + d]);
+                }
+            }
+            if (tid == 0) { params.band_psi_max[row_tile_index] = psi_max; }
+            return;
+        }
+    }
     float const fin = params.final_scale;
     int const b_idx = bh / params.h;
     int const h_idx = bh % params.h;
@@ -463,7 +508,7 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
     }
     auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
         + int64_t(b_idx) * params.dq_batch_stride + int64_t(h_idx) * params.dq_head_stride
-        + int64_t(mb) * kBM * params.dq_row_stride;
+        + int64_t(mb_abs) * kBM * params.dq_row_stride;
     // ## P2B-EPI: the bf16 dQ tile is staged through this warpgroup's own smem_dq region and written with coalesced
     // 16-B stores (one full 512-B row per warp instruction).  Same fp32 * fin, same bf16 rounding, same values.
     uint32_t pk[kNH * kAH / 2];
@@ -510,11 +555,14 @@ fq8_dq_pass2_kernel(CUTE_GRID_CONSTANT P2Params const params) {
 // template symbol overlapping the other FA3-derived libraries, and the FP11-F2 sentinel
 // makes this function numerically DIVERGENT from v10's: the overlap must be
 // impossible by construction, same rationale as run_flash_bwd_fp11_d256).
-template <bool Is_causal>
+template <bool Is_causal, bool TwoAxis = false>
 void run_fq8_dq_pass2_fp11(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     using namespace fq8p2;
-    int const nbm = cute::ceil_div(params.seqlen_q, kBM);
-    int const nbn = cute::ceil_div(params.seqlen_k, kBK);
+    int const full_nbm = cute::ceil_div(params.seqlen_q, kBM);
+    int const nbm = TwoAxis ? params.panel.query_count : full_nbm;
+    int const full_nbn = cute::ceil_div(params.seqlen_k, kBK);
+    bool const banded = params.ds_key_tile_count > 0;
+    int const nbn = banded ? params.ds_key_tile_count : full_nbn;
     int const bh = params.b * params.h;
     ShapeA shape_a = make_shape(Int<kBM>{}, Int<kBK>{}, nbn, nbm, bh);
     StrideA stride_a = make_stride(Int<kBK>{}, _1{}, int64_t(kBM) * kBK,
@@ -523,19 +571,26 @@ void run_fq8_dq_pass2_fp11(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     Tensor mA = make_tensor(make_gmem_ptr(static_cast<Element const*>(params.ds8_ptr)),
                             shape_a, stride_a);
     TmaA tma_a = make_tma_copy(cute::SM90_TMA_LOAD{}, mA, SmemLayoutA{}(_, _, _0{}));
-    ShapeB shape_b = make_shape(Int<kBD>{}, params.seqlen_k, params.b * params.h_k);   // ## FP11-M16: per KV head
+    int const kt_rows = TwoAxis ? nbn * kBK : params.seqlen_k;
+    ShapeB shape_b = make_shape(Int<kBD>{}, kt_rows, params.b * params.h_k);   // ## FP11-M16: per KV head
     // Explicit Kt strides over the collapsed (b, h_k) mode (the host checks b == 1 or batch stride == h_k * head
     // stride); a contiguous twin gives exactly the former {s_k, 1, 256 s_k}.
-    StrideB stride_b = make_stride(params.kt_d_stride, _1{}, params.kt_head_stride);
-    Tensor mB = make_tensor(make_gmem_ptr(static_cast<Element const*>(params.kt_ptr)),
+    StrideB stride_b = make_stride(
+        TwoAxis ? int64_t(kt_rows) : params.kt_d_stride, _1{},
+        TwoAxis ? int64_t(kBD) * kt_rows : params.kt_head_stride);
+    Tensor mB = make_tensor(make_gmem_ptr(static_cast<Element const*>(TwoAxis ? params.panel.panel_kt : params.kt_ptr)),
                             shape_b, stride_b);
     TmaB tma_b = make_tma_copy(cute::SM90_TMA_LOAD{}, mB, SmemLayoutB{}(_, _, _0{}));
     P2Params p2{tma_a, tma_b, shape_a, shape_b, params.psi_ptr,
                 params.dq_ptr, params.dq_row_stride, params.dq_head_stride,
                 params.dq_batch_stride,
                 params.scale_softmax / 256.0f, nbm, nbn, params.h, params.h_k,
-                params.dq_acc_ptr, params.dqa_row_stride, params.dqa_head_stride, params.dq_acc_mode};
-    auto* kernel = &fq8p2::fq8_dq_pass2_kernel<Is_causal>;
+                params.dq_acc_ptr, params.dqa_row_stride, params.dqa_head_stride, params.dq_acc_mode,
+                params.ds_key_tile_begin, full_nbn, params.panel.query_begin, full_nbm,
+                params.dq_band_carry, params.dq_band_psi_max};
+    auto* kernel = TwoAxis ? &fq8p2::fq8_dq_pass2_kernel<Is_causal, true, true>
+                           : (banded ? &fq8p2::fq8_dq_pass2_kernel<Is_causal, true>
+                                     : &fq8p2::fq8_dq_pass2_kernel<Is_causal>);
     constexpr int kSmem = int(sizeof(SharedStorage));
     if (kSmem >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));

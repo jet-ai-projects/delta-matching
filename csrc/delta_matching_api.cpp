@@ -17,10 +17,13 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cmath>
 
 #include "flash_bwd_fp8_params.h"   // Flash_fwd_fp8_params / Flash_bwd_fp8_params (pulls flash.h)
+#include "d256_panel_schedule.h"
 // ## bf16-dP: the build (_buildcfg.py) passes -DFA3FP11_P1R_SAGEDP to every TU; this keeps the host TU compilable alone.
 #ifndef FA3FP11_P1R_SAGEDP
 #define FA3FP11_P1R_SAGEDP 0
@@ -50,11 +53,19 @@ void run_flash_fwd_fp8f_d256_vt(Flash_fwd_fp8_params &params, cudaStream_t strea
 template <bool Is_causal>
 void run_flash_bwd_fp11_d256(Flash_bwd_fp8_params &params, cudaStream_t stream);
 template <bool Is_causal>
+void run_flash_bwd_fp11_d256_panel(Flash_bwd_fp8_params &params, cudaStream_t stream, bool packed);
+template <bool Is_causal>
 void run_flash_delta_fp11_d256(Flash_bwd_fp8_params &params, cudaStream_t stream);
+template <bool IsCausal>
+void run_flash_delta_d256_row(Flash_bwd_fp8_params& params, cudaStream_t stream);
 // ## Delta-Matching-128 (M19): the head_dim 128 instantiations (compiled when FA3FP11_HD128=1;
 // the same ops dispatch on head_size, the block-scale contract is [128, 64] = the Triton reference's).
 template <bool Is_causal>
 void run_flash_fwd_fp8f_d128(Flash_fwd_fp8_params &params, cudaStream_t stream);
+
+#if !defined(FA3FP11_DBG) && !FA3FP11_P1R_SAGEDP
+void run_flash_fwd_fp8f_d128_cp_vt(Flash_fwd_fp8_params& params, cudaStream_t stream);
+#endif
 template <bool Is_causal>
 void run_flash_bwd_fp11_d128(Flash_bwd_fp8_params &params, cudaStream_t stream);
 template <bool Is_causal>
@@ -100,6 +111,43 @@ void dm_check_scales(char const* op, std::initializer_list<at::Tensor> ts) {
     for (auto const& t : ts) {
         TORCH_CHECK(t.dim() == 3 && t.scalar_type() == at::kFloat, "delta_matching ", op, ": scales must be 3-D fp32 tensors");
     }
+}
+
+void dm_check_cp_d256_tma(char const* op, std::initializer_list<at::Tensor> codes) {
+    for (auto const& t : codes) {
+        // The last dimension is contiguous in both raw BSHD operands and
+        // BHDS twins. Sort the remaining modes to admit either physical head
+        // order and padded or sliced views without allowing overlapping rows.
+        TORCH_CHECK(t.dim() == 4 && t.stride(3) == 1 && t.size(3) > 0 && t.size(3) <= INT32_MAX,
+                    "delta_matching ", op, ": invalid FP8 tensor map shape or inner stride");
+        std::array<int, 3> dims{0, 1, 2};
+        std::sort(dims.begin(), dims.end(), [&](int a, int b) { return t.stride(a) < t.stride(b); });
+        int64_t extent = t.size(3);
+        for (int const dim : dims) {
+            int64_t const size = t.size(dim), stride = t.stride(dim);
+            TORCH_CHECK(size > 0 && size <= INT32_MAX,
+                        "delta_matching ", op, ": FP8 tensor map dimensions must be positive int32 values");
+            if (size == 1) { continue; }
+            TORCH_CHECK(stride >= extent && stride < (int64_t{1} << 40) && stride <= INT64_MAX / size,
+                        "delta_matching ", op, ": FP8 tensor map rows must be non-overlapping with valid strides");
+            extent = stride * size;
+        }
+    }
+}
+
+void dm_check_cp_d256_rows(char const* op, at::Tensor const& rows, at::IntArrayRef shape) {
+    TORCH_CHECK(rows.scalar_type() == at::kFloat && rows.sizes() == shape && rows.is_contiguous()
+                && reinterpret_cast<uintptr_t>(rows.data_ptr()) % 16 == 0,
+                "delta_matching ", op, ": row statistics must be contiguous 16-byte aligned FP32 (b, h, s_q)");
+}
+
+void dm_check_cp_d256_scales(char const* op, at::Tensor const& q, at::Tensor const& k,
+                            at::Tensor const& qs, at::Tensor const& ks, at::Tensor const& vs, at::Tensor const& dos) {
+    std::array<int64_t, 3> const qs_shape{q.size(0), q.size(2), q.size(1) / fp11_quant_rows_q(256)};
+    std::array<int64_t, 3> const ks_shape{k.size(0), k.size(2), k.size(1) / fp11_quant_keys(256)};
+    TORCH_CHECK(qs.sizes() == at::IntArrayRef(qs_shape) && dos.sizes() == at::IntArrayRef(qs_shape)
+                && ks.sizes() == at::IntArrayRef(ks_shape) && vs.sizes() == at::IntArrayRef(ks_shape),
+                "delta_matching ", op, ": FP8 scales must match batch, heads and token blocks");
 }
 
 // ## FQ8F: the faithful recipe fp8 d256 forward on FA3's schedule (per-row,
@@ -195,7 +243,23 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
     bool const use_vt = vt8.has_value() && vt8->defined();
     if (use_vt) {   // ## VT: the forward TMA-loads the pre-transposed V twin instead of transposing V in smem
         at::Tensor const& vt = *vt8;
+#if !defined(FA3FP11_DBG) && !FA3FP11_P1R_SAGEDP
+        if (head_size == 128) {
+            bool const primary_heads = num_heads == 24 && num_heads_k == 4;
+            bool const rotated_heads = num_heads == 12 && num_heads_k == 2;
+            bool const rectangle = (seqlen_q == 524288 && seqlen_k == 262144) ||
+                                   (seqlen_q == 262144 && seqlen_k == 524288);
+            bool const smaller_rectangle = (seqlen_q == 262144 && seqlen_k == 131072) ||
+                                           (seqlen_q == 131072 && seqlen_k == 262144);
+            bool const square = seqlen_q == seqlen_k && (seqlen_q == 524288 || seqlen_q == 262144);
+            TORCH_CHECK(batch_size == 1 && ((is_causal && primary_heads && square) ||
+                        (!is_causal && primary_heads && smaller_rectangle) ||
+                        (!is_causal && (primary_heads || rotated_heads) && rectangle && params.num_sm >= 2)),
+                        "delta_matching fwd: unsupported D128 CP V-twin geometry");
+        }
+#else
         TORCH_CHECK(head_size == 256, "delta_matching fwd: the V twin is a head_dim-256 path");
+#endif
         dm_check_inputs("fwd", q8, {vt});
         dm_check_codes("fwd", {vt});
         TORCH_CHECK(vt.dim() == 4 && vt.size(0) == batch_size && vt.size(1) == num_heads_k && vt.size(2) == head_size
@@ -206,6 +270,12 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
         params.v_dim_stride = vt.stride(3);
     }
     auto stream = at::cuda::getCurrentCUDAStream().stream();
+#if !defined(FA3FP11_DBG) && !FA3FP11_P1R_SAGEDP
+    if (head_size == 128 && use_vt) {
+        run_flash_fwd_fp8f_d128_cp_vt(params, stream);
+        return {o, lse};
+    }
+#endif
     if (head_size == 128) {
         if (is_causal) { run_flash_fwd_fp8f_d128<true>(params, stream); }   // ## Delta-Matching-128
         else { run_flash_fwd_fp8f_d128<false>(params, stream); }
@@ -284,13 +354,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     at::Tensor dq_out = at::Tensor(),
     at::Tensor dk_out = at::Tensor(),
     at::Tensor dv_out = at::Tensor(),
-    at::Tensor* psi_out = nullptr
+    at::Tensor* psi_out = nullptr,
+    int query_panel_rows = 0,
+    int key_panel_rows = 0
 ) {
+    bool const two_axis = query_panel_rows != 0;
     c10::cuda::CUDAGuard device_guard(q8.device());
     bool const ring = dq_acc.defined();
     dm_check_inputs("bwd", q8, {dout8, k8, v8, lse, delta, kt8, qt8, dot8, q8s, k8s, v8s, do8s, vraw, doraw, dq_acc});
     dm_check_codes("bwd", {dout8, q8, k8, v8, kt8, qt8, dot8});
     dm_check_scales("bwd", {q8s, k8s, v8s, do8s});
+    if (two_axis) {
+        constexpr char op[] = "bwd_fp8_panel_cp_d256";
+        dm_check_cp_d256_tma(op, {dout8, q8, k8, v8, qt8, dot8});
+        dm_check_cp_d256_rows(op, lse, {q8.size(0), q8.size(2), q8.size(1)});
+        dm_check_cp_d256_rows(op, delta, {q8.size(0), q8.size(2), q8.size(1)});
+        dm_check_cp_d256_scales(op, q8, k8, q8s, k8s, v8s, do8s);
+    }
     auto const sizes = q8.sizes();
     int const batch_size = sizes[0], seqlen_q = sizes[1], num_heads = sizes[2], head_size = sizes[3];
     int const seqlen_k = k8.size(1);
@@ -309,7 +389,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     TORCH_CHECK(int64_t(batch_size) * num_heads <= 65535, "delta_matching bwd: batch * heads must be at most 65535");
     TORCH_CHECK(v8.size(2) == num_heads_k && num_heads % num_heads_k == 0,
                 "delta_matching bwd: k8/v8 heads must divide q8 heads (native GQA)");
-    TORCH_CHECK((psi_out != nullptr && !kt8.defined()) || (kt8.defined() && kt8.size(0) == batch_size
+    TORCH_CHECK(((psi_out != nullptr || two_axis) && !kt8.defined()) || (kt8.defined() && kt8.size(0) == batch_size
                 && kt8.size(1) == num_heads_k && kt8.size(2) == head_size && kt8.size(3) == seqlen_k),
                 "delta_matching bwd: kt8 must be (b, h_k, d, s_k)");
     TORCH_CHECK(k8s.size(1) == num_heads_k && v8s.size(1) == num_heads_k && q8s.size(1) == num_heads && do8s.size(1) == num_heads,
@@ -380,6 +460,27 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
 #endif
     // ## M23 HALFPSI: at head_dim 128 pass 1 publishes one psi per (tile, warpgroup half): [BH, nbm, nbn, 2].
     int const npsi_t = (FA3FP11_HALFPSI && head_size == 128) ? 2 : 1;
+    int band_tiles = nbn;
+    at::Tensor band_carry, band_psi_max;
+    int query_tiles = nbm;
+    at::Tensor dk_panel, dv_panel, panel_bases;
+    if (two_axis) {
+        TORCH_CHECK(head_size == 256 && batch_size == 1 && num_heads_k == 1 &&
+                    !ring && !ws.defined() && psi_out == nullptr,
+                    "D256 two-axis backward requires one batch and one KV head per call");
+        constexpr int promote_rows = d256_panel::BlockRows * d256_panel::PromotionTiles;
+        TORCH_CHECK(query_panel_rows >= 64 && key_panel_rows >= 64 &&
+                    (query_panel_rows >= seqlen_q || query_panel_rows % promote_rows == 0) &&
+                    (key_panel_rows >= seqlen_k || key_panel_rows % promote_rows == 0),
+                    "D256 panel boundaries must follow the native 512-token promotion intervals");
+        query_tiles = std::min(nbm, query_panel_rows / 64);
+        band_tiles = std::min(nbn, key_panel_rows / 64);
+        dk_panel = torch::empty({num_heads, band_tiles, 64, head_size}, opts.dtype(at::kFloat));
+        dv_panel = torch::empty_like(dk_panel);
+        panel_bases = torch::empty({num_heads, band_tiles, 2, 2}, opts.dtype(at::kFloat));
+        band_carry = torch::empty({num_heads, nbm, 64, head_size}, opts.dtype(at::kFloat));
+        band_psi_max = torch::empty({num_heads, nbm}, opts.dtype(at::kFloat));
+    }
     at::Tensor ds8, psi;
     if (psi_out != nullptr) {
         // Pass 1 still constructs a TMA descriptor but issues no dS stores.
@@ -395,8 +496,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
         ds8 = ws.narrow(0, 0, nds8).view({int64_t(batch_size) * num_heads, nbm, nbn, 64, kbn});
         psi = ws.narrow(0, nds8, 4 * npsi).view(at::kFloat).view({int64_t(batch_size) * num_heads, nbm, nbn, npsi_t});
     } else {
-        ds8 = torch::empty({int64_t(batch_size) * num_heads, nbm, nbn, 64, kbn}, opts);   // ## Delta-Matching-128: [64, kbn] tiles
-        psi = torch::empty({int64_t(batch_size) * num_heads, nbm, nbn, npsi_t}, opts.dtype(at::kFloat));
+        ds8 = torch::empty({int64_t(batch_size) * num_heads, query_tiles, band_tiles, 64, kbn}, opts);
+        psi = torch::empty({int64_t(batch_size) * num_heads, query_tiles, band_tiles, npsi_t}, opts.dtype(at::kFloat));
     }
 #ifdef FA3FP11_DBG
     if (g_dbg_ds8 != nullptr) { *g_dbg_ds8 = ds8; *g_dbg_psi = psi; }   // ## DBG (bwd_fp8_dbg_ds only)
@@ -504,6 +605,30 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_core(
     if (head_size == 128) {
         if (is_causal) { run_flash_bwd_fp11_d128<true>(params, stream); }   // ## Delta-Matching-128
         else { run_flash_bwd_fp11_d128<false>(params, stream); }
+    } else if (two_axis) {
+        params.dq_band_carry = band_carry.data_ptr<float>();
+        params.dq_band_psi_max = band_psi_max.data_ptr<float>();
+        params.panel.dk = dk_panel.data_ptr<float>();
+        params.panel.dv = dv_panel.data_ptr<float>();
+        params.panel.bases = panel_bases.data_ptr<float>();
+        at::Tensor panel_kt;
+        int previous_key = -1;
+        bool const packed = d256_panel::packed_cp_p1(seqlen_q, seqlen_k, is_causal, num_heads);
+        d256_panel::each(nbm, nbn, query_tiles, band_tiles, is_causal, [&](d256_panel::Bounds bounds) {
+            params.panel.query_begin = bounds.query_begin;
+            params.panel.query_count = bounds.query_count;
+            params.ds_key_tile_begin = bounds.key_begin;
+            params.ds_key_tile_count = bounds.key_count;
+            if (previous_key != bounds.key_begin) {
+                panel_kt = at::Tensor();
+                panel_kt = k8.view(at::kByte).narrow(1, bounds.key_begin * 64, bounds.key_count * 64)
+                    .permute({0, 2, 3, 1}).contiguous();
+                params.panel.panel_kt = panel_kt.data_ptr();
+                previous_key = bounds.key_begin;
+            }
+            if (is_causal) { run_flash_bwd_fp11_d256_panel<true>(params, stream, packed); }
+            else { run_flash_bwd_fp11_d256_panel<false>(params, stream, packed); }
+        });
     } else {
         if (is_causal) { run_flash_bwd_fp11_d256<true>(params, stream); }
         else { run_flash_bwd_fp11_d256<false>(params, stream); }
@@ -573,6 +698,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t(
     return bwd_fp8_core(dout8, q8, k8, v8, lse, delta, kt8, qt8, dot8, q8s, k8s, v8s,
                         do8s, softmax_scale, is_causal,
                         nullptr, nullptr, nullptr);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_panel_cp_d256(
+    at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8,
+    at::Tensor lse, at::Tensor delta, at::Tensor qt8, at::Tensor dot8,
+    at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s,
+    double softmax_scale, bool is_causal, int64_t query_panel_rows, int64_t key_panel_rows
+) {
+    TORCH_CHECK(query_panel_rows > 0 && query_panel_rows <= INT32_MAX &&
+                key_panel_rows > 0 && key_panel_rows <= INT32_MAX,
+                "D256 two-axis panel lengths must be positive 32-bit token counts");
+    return bwd_fp8_core(dout8, q8, k8, v8, lse, delta, {}, qt8, dot8, q8s, k8s, v8s, do8s,
+                        softmax_scale, is_causal, nullptr, nullptr, nullptr, {}, {}, {}, 0,
+                        {}, {}, {}, {}, nullptr, int(query_panel_rows), int(key_panel_rows));
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_kv_psi(
@@ -665,7 +804,8 @@ at::Tensor delta_fp8_core(
     bool is_causal,
     unsigned int* dbg_cks_ptr,
     at::Tensor* mass_out = nullptr,
-    int64_t scratch_bytes = 0
+    int64_t scratch_bytes = 0,
+    bool cp_d256 = false
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
     dm_check_inputs("delta", q8, {dout8, k8, v8, lse, q8s, k8s, v8s, do8s});
@@ -677,6 +817,13 @@ at::Tensor delta_fp8_core(
         TORCH_CHECK(mass_out != nullptr, "delta_matching delta: kt8 is required by the legacy API");
     }
     dm_check_scales("delta", {q8s, k8s, v8s, do8s});
+    if (cp_d256) {
+        constexpr char op[] = "delta_fp8_parts_cp_d256";
+        TORCH_CHECK(q8.size(3) == 256, "delta_matching ", op, ": expected head_dim 256");
+        dm_check_cp_d256_tma(op, {dout8, q8, k8, v8});
+        dm_check_cp_d256_rows(op, lse, {q8.size(0), q8.size(2), q8.size(1)});
+        dm_check_cp_d256_scales(op, q8, k8, q8s, k8s, v8s, do8s);
+    }
     auto const sizes = q8.sizes();
     int const batch_size = sizes[0], seqlen_q = sizes[1], num_heads = sizes[2], head_size = sizes[3];
     int const seqlen_k = k8.size(1);
@@ -723,18 +870,22 @@ at::Tensor delta_fp8_core(
     // barrier (fp11_delta.h header).
     // Only the head_dim-256 pass 0 writes these partials; the head_dim-128 pass 0 folds in registers (it reads and
     // writes nothing but the delta), so it gets a one-element placeholder instead of B*H*N^2/8 bytes.
+    // A row-owned CTA writes numerator and mass directly for its query rows.
+    // Keep the existing slab reduction for other entry points and for batches.
+    bool const row_owned = cp_d256 && head_size == 256 && batch_size == 1 && mass_out != nullptr
+        && seqlen_q <= 65535 * 128;
     int part_rows = seqlen_q;
-    if (head_size == 256 && mass_out != nullptr && scratch_bytes > 0) {
+    if (head_size == 256 && !row_owned && mass_out != nullptr && scratch_bytes > 0) {
         int64_t const bytes_per_row = int64_t(batch_size) * num_heads * nbn * 2 * sizeof(float) * 2;
         int64_t const fits = scratch_bytes / bytes_per_row / 64 * 64;
         part_rows = int(std::min(int64_t(seqlen_q), std::max(int64_t(64), fits)));
     }
-    at::Tensor part = head_size == 256 ? torch::empty({int64_t(batch_size) * num_heads, nbn, 2, part_rows}, opts.dtype(at::kFloat))
+    at::Tensor part = head_size == 256 && !row_owned ? torch::empty({int64_t(batch_size) * num_heads, nbn, 2, part_rows}, opts.dtype(at::kFloat))
                                        : torch::empty({1}, opts.dtype(at::kFloat));
     at::Tensor mass_part;
     if (mass_out != nullptr) {
         *mass_out = torch::empty_like(dlt);
-        if (head_size == 256) { mass_part = torch::empty_like(part); }
+        if (head_size == 256 && !row_owned) { mass_part = torch::empty_like(part); }
     }
     // Same lse*log2e prep as bwd_fp8 (identical realized fp32 values, so the
     // pass-0 exp2 consumes the very bytes pass 1 will).
@@ -797,6 +948,9 @@ at::Tensor delta_fp8_core(
     if (head_size == 128) {
         if (is_causal) { run_flash_delta_fp11_d128<true>(params, stream); }   // ## Delta-Matching-128
         else { run_flash_delta_fp11_d128<false>(params, stream); }
+    } else if (row_owned) {
+        if (is_causal) { run_flash_delta_d256_row<true>(params, stream); }
+        else { run_flash_delta_d256_row<false>(params, stream); }
     } else {
         for (int begin = 0; begin < seqlen_q; begin += part_rows) {
             params.dlt_query_begin = begin;
@@ -817,13 +971,14 @@ at::Tensor delta_fp8(
                           is_causal, nullptr);
 }
 
+template <bool CpD256 = false>
 std::tuple<at::Tensor, at::Tensor> delta_fp8_parts(
     at::Tensor dout8, at::Tensor q8, at::Tensor k8, at::Tensor v8, at::Tensor lse,
     at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s, bool is_causal, int64_t scratch_bytes
 ) {
     at::Tensor mass;
     auto numerator = delta_fp8_core(dout8, q8, k8, v8, lse, at::Tensor(), q8s, k8s, v8s, do8s,
-                                    is_causal, nullptr, &mass, scratch_bytes);
+                                    is_causal, nullptr, &mass, scratch_bytes, CpD256);
     return {numerator, mass};
 }
 
@@ -910,10 +1065,15 @@ TORCH_LIBRARY(delta_matching, m) {
           " bool is_causal) -> Tensor");
     m.def("delta_fp8_parts(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse,"
           " Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s, bool is_causal, int scratch_bytes=0) -> (Tensor, Tensor)");
+    m.def("delta_fp8_parts_cp_d256(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse,"
+          " Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s, bool is_causal, int scratch_bytes=0) -> (Tensor, Tensor)");
     // ## FP11-M17 GT
     m.def("bwd_fp8_t(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
+    m.def("bwd_fp8_panel_cp_d256(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
+          " Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s, float softmax_scale,"
+          " bool is_causal, int query_panel_rows, int key_panel_rows) -> (Tensor, Tensor, Tensor)");
     m.def("bwd_fp8_kv_psi(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
@@ -957,8 +1117,10 @@ TORCH_LIBRARY_IMPL(delta_matching, CUDA, m) {
     m.impl("fwd_fp8", &fwd_fp8);
     m.impl("bwd_fp8", &bwd_fp8);
     m.impl("delta_fp8", &delta_fp8);
-    m.impl("delta_fp8_parts", &delta_fp8_parts);
+    m.impl("delta_fp8_parts", &delta_fp8_parts<false>);
+    m.impl("delta_fp8_parts_cp_d256", &delta_fp8_parts<true>);
     m.impl("bwd_fp8_t", &bwd_fp8_t);
+    m.impl("bwd_fp8_panel_cp_d256", &bwd_fp8_panel_cp_d256);
     m.impl("bwd_fp8_kv_psi", &bwd_fp8_kv_psi);
     m.impl("bwd_fp8_tw", &bwd_fp8_tw);   // ## WS
     m.impl("bwd_fp8_g", &bwd_fp8_g);

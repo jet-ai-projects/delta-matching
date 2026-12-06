@@ -77,6 +77,9 @@ def sources():
          "flash_delta_hdim256_e4m3_fp11_sm90.cu", "fp11_twin_kernel.cu",
          "flash_fwd_hdim128_e4m3_fp8f_sm90.cu", "flash_bwd_hdim128_e4m3_fp8v10_sm90.cu",
          "flash_delta_hdim128_e4m3_fp11v5_sm90.cu"]
+    if not (DBG or BF16_DP):
+        s += ["cp_d128/forward.cu", "cp_d128/panel_cuda.cu", "cp_d128/pack_launch.cu",
+              "cp_d128/panel_api.cpp", "cp_d128/query_packet_api.cpp"]
     return [os.path.join(CSRC, f) for f in s]
 
 
@@ -153,10 +156,13 @@ def clean_ldshared():
 def csrc_sha():
     """A content hash of the kernel sources (file names + bytes, sorted)."""
     import hashlib
+    from pathlib import Path
+
     h = hashlib.sha256()
-    for f in sorted(os.listdir(CSRC)):
-        if f.endswith((".cpp", ".cu", ".h", ".hpp")):
-            h.update(f.encode()); h.update(open(os.path.join(CSRC, f), "rb").read())
+    root = Path(CSRC)
+    for source in sorted(p for p in root.rglob("*") if p.suffix in {".cpp", ".cu", ".h", ".hpp"} and p.is_file()):
+        h.update(source.relative_to(root).as_posix().encode())
+        h.update(source.read_bytes())
     return h.hexdigest()[:12]
 
 

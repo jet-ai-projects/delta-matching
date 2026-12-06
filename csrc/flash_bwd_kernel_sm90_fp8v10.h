@@ -268,7 +268,7 @@ public:
                      work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/true>(params.scheduler, work_tile_info)) {
                     auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                     auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                     auto scheduler_prefetch = [&scheduler, &params, &work_tile_info]() {
                         scheduler.prefetch_next_work(params.scheduler, work_tile_info);
                     };
@@ -288,7 +288,7 @@ public:
                          work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                         auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                         auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                         mainloop.store_dq(params.mainloop, shared_storage, block_coord);
                     }
                 }
@@ -309,7 +309,7 @@ public:
                          work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                         auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                         auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                         mainloop.transpose_loop(params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                                                 smem_pipe_read_q_t, smem_pipe_read_do_t,
                                                 smem_pipe_write_qt, smem_pipe_write_dot,
@@ -337,7 +337,7 @@ public:
                  work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                 auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                 auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
 
                 if constexpr (DeltaPass0) {
                     // ## FP11-M5 pass 0: delta partials only; no dK/dV
@@ -356,6 +356,12 @@ public:
                         params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                         smem_pipe_read, smem_pipe_read_do, smem_pipe_read_qt, smem_pipe_read_dot,
                         tdKrdK, tdVrdV, threadIdx.x - NumCopyThreads, work_idx, block_coord, shared_storage);
+                    if constexpr (CollectiveMainloop::TwoAxis) {
+                        if (params.mainloop.panel.query_begin + params.mainloop.panel.query_count
+                                < get<0>(params.mainloop.shape_Q) / 64) {
+                            continue;
+                        }
+                    }
                     if (tile_valid) {
                         epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
                                        threadIdx.x - NumCopyThreads, block_coord);

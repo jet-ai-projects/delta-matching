@@ -1,10 +1,13 @@
 """Hopper E4M3 blocks for the causal zigzag Delta-Matching ring."""
 
 import os
+import sys
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+
+from . import _cp_ring, _cp_sm90_d128, _cp_sm90_rotate
 
 
 @dataclass(frozen=True)
@@ -19,8 +22,8 @@ class BackwardQuery:
     query: Query
     dout: torch.Tensor
     dout_scales: torch.Tensor
-    query_twin: torch.Tensor
-    dout_twin: torch.Tensor
+    query_twin: torch.Tensor | None
+    dout_twin: torch.Tensor | None
 
 
 def query_tensors(query):
@@ -81,18 +84,24 @@ def prepare(q, k, v, scale, group=None, *, recompute=False):
     return query, wire
 
 
-def prepare_backward(query, dout):
+def _query_twin(codes):
+    from delta_matching.twins import twin_pi
+
+    batch, _, heads, _ = codes.shape
+    return _bhsd(twin_pi(codes.transpose(1, 2).flatten(0, 1).contiguous()), batch, heads)
+
+
+def prepare_backward(query, dout, *, lazy_twins=False):
     from delta_matching.core import blocks
     from delta_matching.producers import doq_m17
-    from delta_matching.twins import twin_pi
 
     batch, _, heads, width = query.codes.shape
     with torch.cuda.device(dout.device):
         d8, ds, _, dt = doq_m17(dout.contiguous(), None, heads, blocks(width)[0],
-                               want_delta=False, want_twin=True)
-        qt = twin_pi(query.codes.transpose(1, 2).flatten(0, 1).contiguous())
+                               want_delta=False, want_twin=not lazy_twins)
+        qt = None if lazy_twins else _query_twin(query.codes)
     return BackwardQuery(query, _bhsd(d8, batch, heads).transpose(1, 2), _bhsd(ds, batch, heads),
-                         _bhsd(qt, batch, heads), _bhsd(dt, batch, heads))
+                         qt, None if lazy_twins else _bhsd(dt, batch, heads))
 
 
 def _operands(query, wire, q_start, k_end, causal):
@@ -114,7 +123,46 @@ def _operands(query, wire, q_start, k_end, causal):
 
 def forward_step(query, wire, q_start, k_end, causal):
     operands = _operands(query, wire, q_start, k_end, causal)
-    return _ops().fwd_fp8(*operands, query.codes.shape[-1] ** -0.5, causal)
+    width = query.codes.shape[-1]
+    ops = _ops()
+    if width == 128 and query.recompute and _cp_sm90_d128.native_available(ops):
+        return _cp_sm90_d128.forward(ops, operands, width ** -0.5, causal)
+    return ops.fwd_fp8(*operands, width ** -0.5, causal)
+
+
+def _rotate_d128(query, wire, ring):
+    # Every rank and both autograd passes must agree on the wire protocol.
+    # Workspace limits only change local kernel selection.
+    return (query.recompute and ring.size == 4 and query.codes.shape[1] == _cp_sm90_d128.LOCAL_ROWS
+            and _cp_sm90_d128.eligible(query.codes, wire[0].transpose(1, 2))
+            and _cp_sm90_d128.native_available(_ops()))
+
+
+def ring_forward(query, wire, ring):
+    if _rotate_d128(query, wire, ring):
+        return _cp_sm90_rotate.forward(sys.modules[__name__], query, wire, ring)
+    out, lse, _ = _cp_ring._forward(sys.modules[__name__], query, wire, ring, query.codes.shape[1] // 2, ())
+    return out, lse, query, wire
+
+
+def ring_backward(query, grad_out, lse, wire, ring):
+    backend = sys.modules[__name__]
+    rotate = _rotate_d128(query, wire, ring)
+    batch, length, heads, width = query.codes.shape
+    direct = rotate
+    if (not rotate and ring.size > 1 and query.recompute and (batch, heads, width) == (1, 24, 128)
+            and wire[0].shape[1] == 4 and _cp_sm90_d128.native_available(_ops())):
+        direct = _d128_panel_plan(length, length, True) is not None
+    grad_out = grad_out.contiguous()
+    state = prepare_backward(query, grad_out, lazy_twins=True) if direct else prepare_backward(query, grad_out)
+    if rotate:
+        return _cp_sm90_rotate.backward(backend, state, wire, lse, ring)
+    block = query.codes.shape[1] // 2
+    rows = _cp_ring._row_slices(lse, ring, block)
+    delta, _ = _cp_ring._matched_delta(backend, state, _cp_ring._steps(ring, _cp_ring._rotate_kv(ring, wire), block),
+                                       rows, False, None, None)
+    return _cp_ring._backward(backend, state, _cp_ring._steps(ring, _cp_ring._rotate_kv(ring, wire), block),
+                             ring, rows, _cp_ring._row_slices(delta, ring, block), None, direct_dq=direct)
 
 
 def _chunks(batch, heads, kv_heads, bytes_per_head, cap):
@@ -144,6 +192,15 @@ def _workspace_cap():
     return int(float(os.environ.get("DM_BWD_WS_LIMIT_GB", "8")) * (1 << 30))
 
 
+def _d128_panel_plan(queries, keys, causal):
+    try:
+        cap = _workspace_cap()
+    except (ValueError, OverflowError):
+        # The existing recompute path does not depend on the workspace setting.
+        return None
+    return _cp_sm90_d128.panel_plan(queries, keys, causal, workspace_limit=cap)
+
+
 def _backward_operands(state, wire, q_start, k_end, causal, lse):
     from delta_matching.core import blocks
 
@@ -158,9 +215,16 @@ def delta_step(state, wire, q_start, k_end, causal, lse):
     batch, nq, heads, width = q.shape
     ops = _ops()
     if state.query.recompute:
+        if width == 128 and _cp_sm90_d128.native_available(ops):
+            return _cp_sm90_d128.delta_parts(ops, (do, q, k, v, lse, qs, ks, vs, dos), causal)
         # The D256 native prepass reuses this scratch for consecutive Q-row
         # slabs while retaining absolute tile masks and reduction order.
-        return ops.delta_fp8_parts(do, q, k, v, lse, qs, ks, vs, dos, causal, (192 if width == 256 else 64) << 20)
+        if width == 256:
+            from . import _cp_sm90_d256
+
+            delta_parts = _cp_sm90_d256.delta_parts_operator(ops)
+            return delta_parts(do, q, k, v, lse, qs, ks, vs, dos, causal, 192 << 20)
+        return ops.delta_fp8_parts(do, q, k, v, lse, qs, ks, vs, dos, causal, 64 << 20)
     # D256 stores two FP32 partials per 64-key tile for each of numerator and mass.
     per_head = nq * k_end // 4 if width == 256 else 0
     chunks = tuple(_chunks(batch, heads, k.shape[2], per_head, _workspace_cap()))
@@ -177,13 +241,37 @@ def delta_step(state, wire, q_start, k_end, causal, lse):
     return numerator, mass
 
 
-def backward_step(state, wire, q_start, k_end, causal, lse, delta):
+def _add_query_gradient(sink, batch, heads, gradient):
+    if isinstance(sink, tuple):
+        front, back = sink
+        block = front.shape[1]
+        front[batch, :, heads].add_(gradient[:, :block])
+        back[batch, :, heads].add_(gradient[:, block:])
+    else:
+        sink[batch, :, heads].add_(gradient)
+
+
+def backward_step(state, wire, q_start, k_end, causal, lse, delta, *, dq_sink=None):
     do, q, k, v, lse, qs, ks, vs, dos = _backward_operands(state, wire, q_start, k_end, causal, lse)
     batch, nq, heads, width = q.shape
     kv_heads = k.shape[2]
     ops = _ops()
     recompute = state.query.recompute
-    if recompute:
+    d128_panel = None
+    if width == 128 and recompute and batch == 1 and heads == 6 * kv_heads and _cp_sm90_d128.native_available(ops):
+        d128_panel = _d128_panel_plan(nq, k_end, causal)
+    d256_panel = None
+    if width == 256 and recompute:
+        from . import _cp_sm90_d256
+
+        d256_panel = _cp_sm90_d256.panel_plan(ops, q, k, state.query.codes.shape[1], wire[0].shape[2],
+                                             q_start, causal, _workspace_cap)
+    if d256_panel is not None:
+        per_head, cap, kt = 1, _cp_sm90_d256.PANEL_HEADS, None
+    elif d128_panel is not None:
+        per_head, cap = 1, d128_panel[0]
+        kt = k.view(torch.uint8).permute(0, 2, 3, 1).contiguous().view(torch.float8_e4m3fn)
+    elif recompute:
         from delta_matching.hopper_recompute import recompute_dq
 
         if not hasattr(ops, "bwd_fp8_kv_psi"):
@@ -198,10 +286,19 @@ def backward_step(state, wire, q_start, k_end, causal, lse, delta):
         # The materialized dQ path reads a plain transpose, not pi order.
         kt = k.view(torch.uint8).permute(0, 2, 3, 1).contiguous().view(torch.float8_e4m3fn)
     chunks = tuple(_chunks(batch, heads, kv_heads, per_head, cap))
-    qt, dot = state.query_twin[..., q_start:], state.dout_twin[..., q_start:]
+    qt = None if state.query_twin is None else state.query_twin[..., q_start:]
+    dot = None if state.dout_twin is None else state.dout_twin[..., q_start:]
     scale = width ** -0.5
 
     def launch(do, q, k, v, lse, delta, kt, qt, dot, qs, ks, vs, dos):
+        if d128_panel is not None:
+            return _cp_sm90_d128.backward(do, q, k, v, lse, delta, kt, qt, dot, qs, ks, vs, dos,
+                                         scale, causal, *d128_panel[1:])
+        if qt is None:
+            qt, dot = _query_twin(q), _query_twin(do)
+        if d256_panel is not None:
+            operator, panels = d256_panel
+            return operator(do, q, k, v, lse, delta, qt, dot, qs, ks, vs, dos, scale, causal, *panels)
         if not recompute:
             return ops.bwd_fp8_t(do, q, k, v, lse, delta, kt, qt, dot, qs, ks, vs, dos, scale, causal)
         dk, dv, psi = ops.bwd_fp8_kv_psi(do, q, k, v, lse, delta, qt, dot, qs, ks, vs, dos, scale, causal)
@@ -218,18 +315,25 @@ def backward_step(state, wire, q_start, k_end, causal, lse, delta):
 
     if len(chunks) == 1:
         dq, dk, dv = launch(do, q, k, v, lse, delta.contiguous(), kt, qt, dot, qs, ks, vs, dos)
+        if dq_sink is not None:
+            _add_query_gradient(dq_sink, slice(None), slice(None), dq)
+            dq = None
         return dq, reduce_heads(dk), reduce_heads(dv)
 
-    dq = q.new_empty(q.shape, dtype=torch.bfloat16)
+    dq = q.new_empty(q.shape, dtype=torch.bfloat16) if dq_sink is None else None
     dk = q.new_empty((batch, k_end, kv_heads, width), dtype=torch.bfloat16)
     dv = torch.empty_like(dk)
     for b, h, kv in chunks:
         dq_part, dk_part, dv_part = launch(
             do[b, :, h], q[b, :, h], k[b, :, kv], v[b, :, kv], lse[b, h].contiguous(), delta[b, h].contiguous(),
-            kt[b, kv] if kt is not None else None, qt[b, h], dot[b, h], qs[b, h].contiguous(),
+            kt[b, kv] if kt is not None else None, qt[b, h] if qt is not None else None,
+            dot[b, h] if dot is not None else None, qs[b, h].contiguous(),
             ks[b, kv].contiguous(), vs[b, kv].contiguous(), dos[b, h].contiguous(),
         )
-        dq[b, :, h].copy_(dq_part)
+        if dq_sink is None:
+            dq[b, :, h].copy_(dq_part)
+        else:
+            _add_query_gradient(dq_sink, b, h, dq_part)
         del dq_part
         if h.start == kv.start * ratio and h.stop == kv.stop * ratio:
             dk[b, :, kv].copy_(reduce_heads(dk_part))

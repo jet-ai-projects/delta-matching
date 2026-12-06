@@ -130,18 +130,22 @@ public:
         }
         int const warp_group_thread_idx = threadIdx.x % cutlass::NumThreadsPerWarpGroup;
         PipelineParams pipeline_params;
-        pipeline_params.transaction_bytes = CollectiveMainloop::TmaTransactionBytesQ + CollectiveMainloop::TmaTransactionBytesLSE;
+        pipeline_params.transaction_bytes = CollectiveMainloop::TmaTransactionBytesQ
+            + (CollectiveMainloop::ProducerStats ? 0 : CollectiveMainloop::TmaTransactionBytesLSE);
         int warp_group_idx = cutlass::canonical_warp_group_idx();
         pipeline_params.role = warp_group_idx == 0 ? MainloopPipeline::ThreadCategory::Producer : MainloopPipeline::ThreadCategory::Consumer;
         pipeline_params.is_leader = warp_group_thread_idx == 0;
         pipeline_params.num_consumers = NumMmaThreads;
+        if constexpr (CollectiveMainloop::ProducerStats) { pipeline_params.num_producers = 2; }
         if (warp_idx == 0 && lane_predicate) { shared_storage.pipelines.barrier_KV.init(1 /*numThreads*/); }
         MainloopPipeline pipeline_q(shared_storage.pipelines.pipeline_q, pipeline_params, ClusterShape{});
         auto role_dO = warp_group_idx == 0 ? MainloopPipeline_dO::ThreadCategory::Producer : MainloopPipeline_dO::ThreadCategory::Consumer;
         // The dO pipeline carries raw dO + dPsum. Its transaction count tracked Q's while both were e4m3;
         // under bf16-dP raw dO is bf16, so it must be sized from the collective's own dO constant.
-        PipelineParams_dO pipeline_params_dO {CollectiveMainloop::TmaTransactionBytesdO + CollectiveMainloop::TmaTransactionBytesLSE,
+        PipelineParams_dO pipeline_params_dO {CollectiveMainloop::TmaTransactionBytesdO
+                                              + (CollectiveMainloop::ProducerStats ? 0 : CollectiveMainloop::TmaTransactionBytesLSE),
                                               role_dO, pipeline_params.is_leader, pipeline_params.num_consumers};
+        if constexpr (CollectiveMainloop::ProducerStats) { pipeline_params_dO.num_producers = 2; }
         MainloopPipeline_dO pipeline_do(shared_storage.pipelines.pipeline_do, cute::conditional_return<Q_dO_same_stages>(pipeline_params, pipeline_params_dO), ClusterShape{});
         typename MainloopPipelineQt::Params pipeline_params_qt;
         pipeline_params_qt.transaction_bytes = CollectiveMainloop::TmaTransactionBytesQt;
@@ -152,7 +156,8 @@ public:
         typename MainloopPipelineDOt::Params pipeline_params_dot;
         pipeline_params_dot.transaction_bytes = CollectiveMainloop::TmaTransactionBytesdOt;
         pipeline_params_dot.role = warp_group_idx == 0 ? MainloopPipelineDOt::ThreadCategory::Producer : MainloopPipelineDOt::ThreadCategory::Consumer;
-        pipeline_params_dot.is_leader = warp_group_thread_idx == 0;
+        pipeline_params_dot.is_leader = warp_group_thread_idx ==
+            (CollectiveMainloop::SplitDOt ? cutlass::NumThreadsPerWarp : 0);
         pipeline_params_dot.num_consumers = NumMmaThreads;
         MainloopPipelineDOt pipeline_dot(shared_storage.pipelines.pipeline_dot, pipeline_params_dot, ClusterShape{});
 
@@ -174,14 +179,40 @@ public:
                      work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/true>(params.scheduler, work_tile_info)) {
                     auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                     auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                    int const absolute_n = n_block + (CollectiveMainloop::TwoAxis ? params.mainloop.query_band.key_begin : 0);
+                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {absolute_n, bidh, bidb};
                     auto scheduler_prefetch = [&scheduler, &params, &work_tile_info]() { scheduler.prefetch_next_work(params.scheduler, work_tile_info); };
-                    mainloop.load_gt(params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
+                    mainloop.template load_gt<CollectiveMainloop::SplitDOt>(params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                                      smem_pipe_write, smem_pipe_write_do, smem_pipe_write_qt, smem_pipe_write_dot,
                                      shared_storage, scheduler_prefetch, block_coord);
                 }
-                mainloop.load_tail_gt(pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
+                mainloop.template load_tail_gt<CollectiveMainloop::SplitDOt>(pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                                       smem_pipe_write, smem_pipe_write_do, smem_pipe_write_qt, smem_pipe_write_dot);
+            } else if constexpr (CollectiveMainloop::ProducerStats) {
+                if constexpr (CollectiveMainloop::SplitDOt) {
+                    if (warp_idx_in_warpgroup == 1) {
+                        auto const tile = scheduler.template get_initial_work</*IsProducerWarp=*/true>(params.scheduler);
+                        if (tile.is_valid(params.scheduler)) {
+                            auto const [n_block, bidh, bidb, split] = tile.get_block_coord(params.scheduler);
+                            (void)split;
+                            int const absolute_n = n_block + params.mainloop.query_band.key_begin;
+                            mainloop.load_dot(params.mainloop, pipeline_dot, shared_storage,
+                                              cute::make_tuple(absolute_n, bidh, bidb));
+                        }
+                    }
+                }
+                if (warp_idx_in_warpgroup == (CollectiveMainloop::SplitDOt ? 2 : 1)) {
+                    // The full-mask SingleTileScheduler is stateless and gives
+                    // this worker the same key tile and head as the TMA warp.
+                    auto const tile = scheduler.template get_initial_work</*IsProducerWarp=*/true>(params.scheduler);
+                    if (tile.is_valid(params.scheduler)) {
+                        auto const [n_block, bidh, bidb, split] = tile.get_block_coord(params.scheduler);
+                        (void)split;
+                        int const absolute_n = n_block + params.mainloop.query_band.key_begin;
+                        mainloop.load_stats(params.mainloop, pipeline_q, pipeline_do, shared_storage,
+                                            cute::make_tuple(absolute_n, bidh, bidb));
+                    }
+                }
             }
         } else {  // Consumer
             cutlass::arch::warpgroup_reg_alloc<MmaRegisterRequirement>();
@@ -199,14 +230,18 @@ public:
                  work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                 auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                 auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                int const absolute_n = n_block + (CollectiveMainloop::TwoAxis ? params.mainloop.query_band.key_begin : 0);
+                cute::tuple<int32_t, int32_t, int32_t> block_coord = {absolute_n, bidh, bidb};
                 // dK and dV accumulators: (kBlockN keys, kHeadDim) per WG slice (!dKV_swapAB).
                 Tensor tdKrdK = partition_fragment_C(tiled_mma_dKV, select<1, 2>(TileShape_MNK{}));
                 Tensor tdVrdV = partition_fragment_C(tiled_mma_dKV, select<1, 2>(TileShape_MNK{}));
-                bool tile_valid = mainloop.mma(
+                bool tile_valid = mainloop.template mma<CollectiveMainloop::AlignedClamp>(
                     params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                     smem_pipe_read, smem_pipe_read_do, smem_pipe_read_qt, smem_pipe_read_dot,
                     tdKrdK, tdVrdV, threadIdx.x - NumCopyThreads, work_idx, block_coord, shared_storage);
+                if constexpr (CollectiveMainloop::QueryBanded) {
+                    if (!CollectiveMainloop::final_query_band(params.mainloop)) { continue; }
+                }
                 if (tile_valid) {
                     epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV, threadIdx.x - NumCopyThreads, block_coord);
                 } else {

@@ -599,9 +599,8 @@ struct DeltaV6 {
 
 }  // namespace flash
 
-template <bool Is_causal, int kNWG, bool ReturnMass = false>
+template <bool Is_causal, int kNWG, bool ReturnMass = false, class Kernel = flash::DeltaV6<Is_causal, kNWG, ReturnMass>>
 void run_flash_delta_v6_fp11_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    using Kernel = flash::DeltaV6<Is_causal, kNWG, ReturnMass>;
     using Element = typename Kernel::Element;
     using namespace cute;
     int const seqlen_q = params.seqlen_q;
