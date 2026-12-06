@@ -89,9 +89,11 @@ route of the training repository, delta-matching-train (`https://github.com/cxcs
 `delta_matching.mla.sparse_mla` is an experimental training operator for the
 GLM-5.3-Flash absorbed geometry. It accepts BF16 queries `[1, Q, 64, 512]`,
 a BF16 latent shared by keys and values `[1, K, 512]`, and int32 physical token
-indices `[1, Q, T]` with up to 2,176 slots. The default softmax scale is `1/16`.
-Causal masking aligns the ends of the query and key sequences. Output and
-input gradients are BF16.
+indices `[1, Q, T]` with up to 2,176 slots. This operator covers the absorbed
+query–latent dot product and shared-latent value reduction. It takes
+preselected indices and has no separate rotary score input. The default
+softmax scale is `1/16`. Causal masking aligns the ends of the query and
+key sequences. Output and input gradients are BF16.
 
 ```python
 from delta_matching.mla import sparse_mla
@@ -112,9 +114,11 @@ Both modes use nondeterministic atomics for the latent gradient.
 group. In a group of size `P`, group rank `r` owns zigzag sequence blocks
 `r` and `2 * P - 1 - r`, in that order. Each rank supplies equally sized
 query and shared-latent shards plus selected token IDs in global sequence
-order. All ranks call forward and backward in the same order and use the
-same options. The operator exchanges FP8 latent codes and reduce-scatters
-latent gradients in FP32 before casting to BF16.
+order. For `P > 1`, the local token count is even and identical across ranks.
+All ranks call forward and backward in the same order with the same options.
+In training, every rank runs backward through this operator with at least
+one local operand requiring a gradient. The operator exchanges FP8 latent
+codes and reduce-scatters latent gradients in FP32 before casting to BF16.
 
 ```python
 from delta_matching.mla import sparse_mla_cp

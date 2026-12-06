@@ -46,7 +46,9 @@ def sparse_mla_cp(q, latent, selected_global, *, group, softmax_scale=GLM53_FLAS
 
     Each rank owns equal front and back zigzag chunks in group rank order
     [rank, 2 * group_size - 1 - rank]. The local query and latent lengths
-    agree. Selected IDs refer to the global logical sequence. All ranks call
+    agree across the group. Selected IDs refer to the global logical
+    sequence. In training, each rank includes the output in its backward
+    pass and at least one local operand requires grad. All ranks call
     forward and backward in the same order with the same kernel options.
     Returns the local BF16 output. Backward reduces the shared-latent
     gradient in FP32 before returning the owner's BF16 shard.

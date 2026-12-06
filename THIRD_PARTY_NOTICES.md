@@ -1,6 +1,6 @@
 # Third-party notices
 
-## flash-attention (FlashAttention-3)
+## flash-attention (FlashAttention-3 and FlashAttention-4)
 
 This repository is licensed under the Apache License 2.0 (`LICENSE`). Several files in `csrc/` are adapted from the
 `hopper/` directory of flash-attention (https://github.com/Dao-AILab/flash-attention, commit
@@ -10,9 +10,9 @@ Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao."): the adapted po
 flash-attention's headers (the `third_party/flash-attention` submodule). The contributors are listed in its AUTHORS
 file. The sparse MLA patches under `delta_matching/` adapt FlashAttention-4
 CuTe kernels from commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3` and use
-the same BSD 3-Clause terms. Their upstream sources retain the Colfax
-International copyright notices, and the FlashAttention-4 distribution
-includes the contributor list. License:
+the same BSD 3-Clause terms. Those sources carry the notice
+“Copyright (c) 2026, Colfax International.” The FlashAttention-4
+distribution includes the contributor list.
 
 ```
 BSD 3-Clause License

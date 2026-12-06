@@ -19,15 +19,25 @@ def _forward_entrypoint():
         actual = None
     if actual != _FA4_VERSION:
         raise RuntimeError(f"SM100 sparse MLA requires flash-attn-4=={_FA4_VERSION}, found {actual}")
+    from flash_attn.cute.config import MlaFwdConfig
     from flash_attn.cute.interface import _flash_attn_fwd
 
-    return _flash_attn_fwd
+    return _flash_attn_fwd, MlaFwdConfig
 
 
 def _forward(q8, c8, indices, qs, cs, scale, causal):
-    out, lse, *_ = _forward_entrypoint()(
+    forward, config_type = _forward_entrypoint()
+    # The pinned 2-CTA forward cannot consume FP8. Keep the pinned 1-CTA
+    # schedule even when FLASH_ATTENTION_MLA_1CTA changes FA4's default.
+    queries = q8.size(1)
+    config = config_type(
+        kernel="1cta", tile_m=128, tile_n=128, q_stage=2 if queries > 2 else 1,
+        num_splits=1, pack_gqa=True, use_clc_scheduler=True, s_ahead=queries >= 8,
+    )
+    out, lse, *_ = forward(
         None, None, c8.unsqueeze(2), qv=q8, gather_kv_indices=indices,
         softmax_scale=scale, causal=causal, return_lse=True, q_descale=qs, v_descale=cs,
+        config=config,
     )
     return out, lse
 

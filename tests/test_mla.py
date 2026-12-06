@@ -73,9 +73,12 @@ def test_empty_rows_and_single_input_gradient():
     assert not latent.grad.any()
 
 
-@pytest.mark.parametrize("context,causal", [(65, True), (19, True), (19, False)])
-def test_sparse_mla_matches_encoded_reference(mla_runtime, context, causal):
+@pytest.mark.parametrize("context,causal,cta_override", [(65, True, None), (19, True, None), (19, False, "0")])
+def test_sparse_mla_matches_encoded_reference(mla_runtime, monkeypatch, context, causal, cta_override):
     from delta_matching.mla_quant import quantize_e4m3
+
+    if cta_override is not None:
+        monkeypatch.setenv("FLASH_ATTENTION_MLA_1CTA", cta_override)
 
     rng = torch.Generator(device="cuda").manual_seed(729)
     q = torch.randn((1, 33, 64, 512), generator=rng, device="cuda", dtype=torch.bfloat16).requires_grad_()
