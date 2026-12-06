@@ -1,0 +1,69 @@
+--- flash_bwd_mla_dq_dqv_sm100_h64.py
++++ flash_bwd_mla_dq_dqv_sm100_h64.py
+@@ -50,4 +50,7 @@
+ from flash_attn.cute.topk_gather_kv import CpasyncGatherKVManagerH64
+ from flash_attn.cute.utils import get_batch_from_cu_tensor
++
++
++from delta_matching._mla_gain_epilogue import _power_of_two_scale, _round_scaled_bf16
+ 
+ 
+@@ -139,4 +142,7 @@
+         mCuSeqlensQ: Optional[cute.Tensor] = None,
+         mCuSeqlensK: Optional[cute.Tensor] = None,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
++        mReplayGain: Optional[cute.Tensor] = None,
+         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
+         stream: cuda.CUstream = None,
+@@ -470,4 +476,7 @@
+             self.tile_sched_params,
+             seqlen_k,
++            mDsScale,
++            mLatentScale,
++            mReplayGain,
+         ).launch(
+             grid=grid,
+@@ -510,4 +519,7 @@
+         tile_sched_params: utils.ClcDynamicPersistentTileSchedulerParams,
+         seqlen_k_static: Int32,
++        mDsScale: Optional[cute.Tensor] = None,
++        mLatentScale: Optional[cute.Tensor] = None,
++        mReplayGain: Optional[cute.Tensor] = None,
+     ):
+         """
+@@ -1128,4 +1140,20 @@
+                             pipeline_epi.producer_commit()
+ 
++                ds_scale = mDsScale[0, token]
++                latent_scale = mLatentScale[0, 0]
++                gain = mReplayGain[0, 0]
++                ds_exp, ds_valid = _power_of_two_scale(ds_scale)
++                c_exp, c_valid = _power_of_two_scale(latent_scale)
++                g_exp, g_valid = _power_of_two_scale(gain)
++                exponent = ds_exp + c_exp + g_exp
++                exact_scales = ds_valid and c_valid and g_valid
++                # Finite FP8 products lie on the 2^-18 lattice. Within
++                # this range their nonzero sums need no FP32 subnormal.
++                fast = exponent >= -108 and exponent <= 127
++                scale = cutlass.Float32(1.)
++                if exact_scales and fast:
++                    scale = ((exponent + 127) << 23).bitcast(cutlass.Float32)
++                elif not exact_scales:
++                    scale = (ds_scale * latent_scale) * gain
+                 # ---- dQv: two N tiles x subtiles through the 2-stage smem ring ----
+                 for n_tile in cutlass.range_constexpr(self.num_hdimv_ntiles):
+@@ -1135,7 +1163,10 @@
+                         cute.arch.fence_view_async_tmem_load()
+                         # convert to output dtype
+-                        tRS_rdQv.store(
+-                            tiled_copy_dQv_r2s.retile(tTR_dQvrAcc).load().to(self.dq_dtype)
+-                        )
++                        raw = tiled_copy_dQv_r2s.retile(tTR_dQvrAcc)
++                        if exact_scales and not fast:
++                            for i in cutlass.range_constexpr(cute.size(raw)):
++                                tRS_rdQv[i] = _round_scaled_bf16(raw[i], exponent)
++                        else:
++                            tRS_rdQv.store((raw.load() * scale).to(self.dq_dtype))
+                         epi_buffer = epi_subtile_counter % self.num_stages_epi
+                         if warp_idx == self.epilogue_warp_ids[0]:

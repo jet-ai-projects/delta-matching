@@ -138,6 +138,76 @@ recomputation on SM90 and D256 SM100. The same API supports first-order
 `torch.compile(matched_attention, fullgraph=True)` with CUDA Graph capture
 disabled for the CP custom operators.
 
+## Sparse absorbed MLA on SM100
+
+`delta_matching.mla.sparse_mla` is an experimental training operator for the
+GLM-5.3-Flash absorbed geometry. It accepts BF16 queries `[1, Q, 64, 512]`,
+a BF16 latent shared by keys and values `[1, K, 512]`, and int32 physical token
+indices `[1, Q, T]` with up to 2,176 slots. This operator covers the absorbed
+query–latent dot product and shared-latent value reduction. It takes
+preselected indices and has no separate rotary score input. The default
+softmax scale is `1/16`. Causal masking aligns the ends of the query and
+key sequences. Output and input gradients are BF16.
+
+```python
+from delta_matching.mla import sparse_mla
+
+output = sparse_mla(absorbed_queries, shared_latent, selected_indices)
+```
+
+For the GLM-5.3-Flash four-token indexer, pass `grouped=True` with causal,
+equal-length queries and latents. Selector slots `0:2048` contain complete
+four-token groups aligned to four physical token IDs. Slots `2048:2051`
+contain the live causal tail. Fill unused slots with `-1`. The operator
+checks the layout and uses general sparse MLA for other selectors.
+
+```python
+output = sparse_mla(absorbed_queries, shared_latent, selected_indices, grouped=True)
+```
+
+Eager first-order autograd uses straight-through gradients on encoded
+operands. The statistics pass computes the softmax correction from the
+same FP8 score and upstream-gradient operands used in backward replay.
+Replay uses TMA sparse latent loads and emits FP8 score gradients one
+query chunk at a time. The latent reduction merges FP16 chunk updates
+in FP32, uses FP32 for heavily repeated keys, and retries in FP32 after
+overflow. Set `accumulation="fp32"` to reduce rounding in the latent sum.
+Both modes use nondeterministic atomics for the latent gradient.
+The grouped path uses a two-bank reduction for the first slab, a compact
+query-gradient loader, and context-sized chunks when `query_chunk` is
+omitted. It verifies the provisional dO scale against all gradient values
+and replays with the exact scale on a mismatch.
+
+`delta_matching.mla.sparse_mla_cp` accepts a caller-owned NCCL process
+group. In a group of size `P`, group rank `r` owns zigzag sequence blocks
+`r` and `2 * P - 1 - r`, in that order. Each rank supplies equally sized
+query and shared-latent shards. Selector rows follow the local zigzag query
+order and their values are global token IDs. For `P > 1`, the local token
+count is even and identical across ranks.
+All ranks call forward and backward in the same order with the same options.
+In training, every rank runs backward through this operator with at least
+one local operand requiring a gradient. The operator exchanges FP8 latent
+codes and reduce-scatters latent gradients in FP32 before casting to BF16.
+
+```python
+from delta_matching.mla import sparse_mla_cp
+
+output = sparse_mla_cp(local_queries, local_latent, selected_global, group=cp_group)
+```
+
+The tested GB200 environment used PyTorch 2.15.0+cu132, Triton 3.9.0, CUTLASS
+DSL 4.8.1 and the pinned FlashAttention-4 source below. The local CuTe
+specializations verify the pinned sources and patched results before
+compiling.
+
+```sh
+pip install "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@b2edfab9f8fa81205884cdc9c0b8859cd32934d3#subdirectory=flash_attn/cute"
+python -m pytest tests/test_mla.py tests/test_mla_gain.py tests/test_mla_grouped.py tests/test_mla_grouped_indices.py tests/test_mla_cp.py
+python -m benchmarks.bench_sparse_mla --grouped --lengths 32768 65536 131072
+torchrun --standalone --nproc-per-node=2 -m benchmarks.bench_sparse_mla \
+    --context-parallel --lengths 65536 131072
+```
+
 ## Tests and benchmarks
 
 ```bash
