@@ -7476,6 +7476,12 @@ class DMBackwardSm100:
             if const_expr(self.dm_tcfence):
                 fence_proxy_async_global()
             barrier.arrive_inc(mdKV_semaphore_cur.iterator, tidx, wg_idx, 1)
+        elif const_expr(self.dm_pers == 0):
+            # The last stage's store / add is not waited in the loop and the warp returns after the
+            # epilogue: the copy must have read its SMEM source before the CTA exits.
+            if leader_warp:
+                cute.arch.cp_async_bulk_commit_group()
+                cute.arch.cp_async_bulk_wait_group(0, read=True)
 
         cute.arch.sync_warp()
         fence_warp_relay()   # fwdfence: all lanes fence + warp sync before the leader's arrive
