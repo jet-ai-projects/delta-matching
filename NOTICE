@@ -10,5 +10,15 @@ Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES, licensed under the BS
 See THIRD_PARTY_NOTICES.md for their license texts. The headers of both that the Hopper build compiles against are
 carried unmodified in third_party/flash-attention, each with its license file (see third_party/README.md).
 
+It carries FlashAttention-4's CuTe DSL package (flash_attn/cute of https://github.com/Dao-AILab/flash-attention, commit
+b2edfab9f8fa81205884cdc9c0b8859cd32934d3) in delta_matching/_fa4, licensed under the BSD 3-Clause License,
+Copyright (c) 2022, the respective contributors, as shown by its AUTHORS file (Tri Dao, Jay Shah, Ted Zadouri,
+Markus Hoehnerbach, Vijay Thakkar, Timmy Liu, Driss Guessous, Reuben Stern); its files keep their own copyright lines
+(among them Colfax International and NVIDIA CORPORATION & AFFILIATES). The files are copied with the module prefix in
+their import statements changed and nothing else, except testing.py, which keeps two of its functions;
+delta_matching/_mla_kernels holds five sources derived from two of them (flash_bwd_mla_sm100.py and
+flash_bwd_mla_dq_dqv_sm100_h64.py) by delta_matching's sparse MLA patches. The package's LICENSE and AUTHORS are in
+delta_matching/_fa4 (see delta_matching/_fa4/UPSTREAM.md).
+
 The context-parallel ring includes code adapted from PithTrain,
 Copyright 2026 PithTrain Contributors, licensed under the Apache License, Version 2.0.

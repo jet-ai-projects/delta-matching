@@ -6,7 +6,7 @@ package's sources, the opts string and compile_env).
 import hashlib
 from pathlib import Path
 
-from flash_attn.cute import cache_utils
+from delta_matching._fa4 import cache_utils
 
 from delta_matching.sm100.launch_cache_sm100 import env
 from delta_matching.sm100.tcgen05_fence_sm100 import TCF_IMPL, TCF_MASK
@@ -49,7 +49,7 @@ def fingerprint(opts=""):
     h = hashlib.sha256(cache_utils._compute_source_fingerprint().encode())
     h.update(opts.encode())   # kernel variant knobs (DM_FWD_OPTS, read in DMForwardSm100.__init__)
     h.update(compile_env().encode())   # compile-time inputs outside FA4's key and the opts
-    for f in sorted(PACKAGE_DIR.glob("*.py")):
-        h.update(f.name.encode())
+    for f in sorted(PACKAGE_DIR.rglob("*.py")):
+        h.update(f.relative_to(PACKAGE_DIR).as_posix().encode())
         h.update(f.read_bytes())
     return h.hexdigest()[:24]

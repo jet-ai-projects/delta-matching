@@ -9,11 +9,18 @@ Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao."): the adapted po
 3-Clause terms below, and our changes to those files are under the Apache License 2.0. The kernels also compile against
 flash-attention's headers, which are carried unmodified in `third_party/flash-attention/hopper`; flash-attention's
 `LICENSE` and `AUTHORS` files are beside that directory, in `third_party/flash-attention`. The contributors are listed
-in that AUTHORS file. The sparse MLA patches under `delta_matching/` adapt FlashAttention-4
-CuTe kernels from commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3` and use
-the same BSD 3-Clause terms. Those sources carry the notice
-“Copyright (c) 2026, Colfax International.” The FlashAttention-4
-distribution includes the contributor list.
+in that AUTHORS file.
+
+FlashAttention-4's CuTe DSL package (`flash_attn/cute` at commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3`) is
+carried in `delta_matching/_fa4`: the 54 files that delta_matching's imports reach, copied with the module prefix in
+their import statements changed from `flash_attn.cute` to `delta_matching._fa4` and nothing else, except `testing.py`,
+which keeps only `maybe_fake_tensor_mode` and `is_fake_mode`. Its `LICENSE` (the text below) and `AUTHORS` (Tri Dao, Jay
+Shah, Ted Zadouri, Markus Hoehnerbach, Vijay Thakkar, Timmy Liu, Driss Guessous, Reuben Stern) are carried beside them,
+and `delta_matching/_fa4/MANIFEST.json` lists every file with its SHA-256 upstream and in-tree. The files keep their own
+copyright lines (among them “Copyright (c) 2026, Colfax International.” and NVIDIA CORPORATION & AFFILIATES). The sparse
+MLA patches in `tools/mla_patches/` adapt two of these files (`flash_bwd_mla_sm100.py` and
+`flash_bwd_mla_dq_dqv_sm100_h64.py`); the five patched sources derived from them, stored in
+`delta_matching/_mla_kernels/`, use the same BSD 3-Clause terms.
 
 ```
 BSD 3-Clause License

@@ -7,7 +7,7 @@
   lockstep      P / dS / dS-code hashes of the fused dK/dV kernel equal those of the dQ kernel row by row (dm_attn_debug lockstep=True);
   plan classes  the dS-workspace dQ path under every chunk plan class (batch, KV-head groups, q-head carry, causal q bands, the
                 above-cap fallback) is bitwise the default call.
-Needs an sm_100 GPU (B200 / GB200) with the CuTe DSL (nvidia-cutlass-dsl, flash-attn cute); skipped elsewhere.  The first run compiles
+Needs an sm_100 GPU (B200 / GB200) with the CuTe DSL (nvidia-cutlass-dsl); skipped elsewhere.  The first run compiles
 the kernels into the CuTe DSL cache (FLASH_ATTENTION_CUTE_DSL_CACHE_DIR), later runs load them (~2 minutes then)."""
 import math
 import os

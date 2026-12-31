@@ -10,8 +10,8 @@ import dataclasses
 import threading
 
 import torch
-import flash_attn.cute.interface as fi
-from flash_attn.cute import cache_utils
+import delta_matching._fa4.interface as fi
+from delta_matching._fa4 import cache_utils
 
 from .dm_pass0_hd256_sm100 import DMPass0Hd256Sm100
 from .compile_cache_sm100 import fingerprint

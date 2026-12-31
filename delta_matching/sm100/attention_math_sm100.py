@@ -75,7 +75,7 @@ def dm_bwd_p_pair_poly(s0: Float32, s1: Float32, c: Float32, l2: Float32):
     Alternative (not used by default): the same fp32 FFMA, exp2 via FA4's degree-3 FMA
     polynomial (no MUFU).
     """
-    from flash_attn.cute import utils as fa_utils
+    from delta_matching._fa4 import utils as fa_utils
     x0, x1 = cute.arch.fma_packed_f32x2((s0, s1), (c, c), (-l2, -l2))
     return fa_utils.ex2_emulation_2(x0, x1)
 
@@ -91,7 +91,7 @@ def dm_bwd_p_pair_mix(s0: Float32, s1: Float32, c: Float32, l2: Float32, odd):
     branches), and every element uses the same method in the Q-stationary pass 0 (rows = queries)
     and the KV-stationary backward (rows = keys).
     """
-    from flash_attn.cute import utils as fa_utils
+    from delta_matching._fa4 import utils as fa_utils
     x0, x1 = cute.arch.fma_packed_f32x2((s0, s1), (c, c), (-l2, -l2))
     xm = Float32(cutlass.select_(odd, x1, x0))
     xp = Float32(cutlass.select_(odd, x0, x1))
@@ -159,7 +159,7 @@ def ex2_poly5_2(x: Float32, y: Float32, *, loc=None, ip=None):
     polynomial). Inputs are clamped at -126 (results ~2^-126 instead of 0 below that; negligible vs
     any row sum).
     """
-    from flash_attn.cute import utils as fu
+    from delta_matching._fa4 import utils as fu
     fp32_round_int = float(2**23 + 2**22)
     # clamp at -126: c0 < 1 means 2^frac can be < 1, and floor(x) = -127 would wrap the exponent field
     xy = (cute.arch.fmax(x, -126.0), cute.arch.fmax(y, -126.0))
@@ -183,7 +183,7 @@ def ex2_poly6_2(x: Float32, y: Float32):
     element metric; results below 2^-126 (x < -126, incl. -inf) are flushed to 0
     exactly like ex2.approx.ftz.
     """
-    from flash_attn.cute import utils as fu
+    from delta_matching._fa4 import utils as fu
     fp32_round_int = float(2**23 + 2**22)
     xy = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))
     r = cute.arch.add_packed_f32x2(xy, (fp32_round_int, fp32_round_int), rnd="rm")

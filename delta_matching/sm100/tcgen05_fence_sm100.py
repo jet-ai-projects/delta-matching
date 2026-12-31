@@ -49,9 +49,9 @@ def tcgen05_fence_before(*, loc=None, ip=None):
 # (producer, before the sync) and tcgen05.fence::after_thread_sync (consumer, after it); the FA4-derived pipelines emit no such
 # fences. While a kernel body is traced with fences on, every marked pipeline / barrier wait gets fence::after and every arrive
 # gets fence::before (on sm_100a both emit no SASS: they only forbid ptxas from moving tcgen05 ops across the sync).
-# The wrappers are installed on SHARED classes (cutlass.pipeline, flash_attn.cute.pipeline, cutlass.cute.arch) that survive a
-# purge and re-import of delta_matching, so the fence state lives in one process-wide module outside the delta_matching
-# namespace (sys.modules["_dm_tcf_state"]); every import unwraps any installed wrapper (this tree's or an older tree's) to the raw
+# The wrappers are installed on classes outside this module (cutlass.pipeline, the carried FA4's pipeline, cutlass.cute.arch);
+# cutlass's survive a purge and re-import of delta_matching, so the fence state lives in one process-wide module outside the
+# delta_matching namespace (sys.modules["_dm_tcf_state"]); every import unwraps any installed wrapper (this tree's or an older tree's) to the raw
 # method and re-wraps it, and end_kernel_fences raises FenceBuildTrap when a kernel marked tcgen05 pipelines but no wrapper fence
 # came out. The state module name, its attributes and the _dm_tcf / _dm_tcfm / _dm_tcf_state marks on wrappers are a protocol
 # shared with older trees and the test harnesses, so they keep their spelling.
@@ -197,20 +197,18 @@ def install_fences():
     elect_one.__wrapped__ = elect_one_raw
     elect_one.__doc__ = elect_one_raw.__doc__
     cute_arch.elect_one = elect_one
-    # flash_attn NamedBarrier.arrive_and_wait_unaligned calls nvvm.barrier_cta_sync directly (bypasses cute.arch.barrier)
-    try:
-        import flash_attn.cute.pipeline as fa_pipeline
-        named_barrier = fa_pipeline.NamedBarrier
-        for n, b, a in (("arrive_and_wait_unaligned", True, True), ("arrive_unaligned", True, False)):
-            f = named_barrier.__dict__.get(n)
-            if f is not None:
-                setattr(named_barrier, n, wrap_fences(f, b, a))
-    except Exception:   # pragma: no cover
-        pass
+    # the carried FA4's NamedBarrier.arrive_and_wait_unaligned calls nvvm.barrier_cta_sync directly (bypasses cute.arch.barrier)
+    # (no try / except here: a failing import would silently drop these fences)
+    import delta_matching._fa4.pipeline as fa_pipeline
+    named_barrier = fa_pipeline.NamedBarrier
+    for n, b, a in (("arrive_and_wait_unaligned", True, True), ("arrive_unaligned", True, False)):
+        f = named_barrier.__dict__.get(n)
+        if f is not None:
+            setattr(named_barrier, n, wrap_fences(f, b, a))
 
 
 # Minimal mode (FENCE_MODE == 1): fences only on objects marked by mark_fenced (tcgen05 pipelines + barriers that relay
-# tcgen05 state). Marking swaps the instance's class to a subclass (like flash_attn's create()); the wrappers check it.
+# tcgen05 state). Marking swaps the instance's class to a subclass (like FA4's create()); the wrappers check it.
 # kinds: "ua" = PipelineUmmaAsync (MMA producer via tcgen05.commit -> thread consumer), "au" = PipelineAsyncUmma
 # (thread producer -> MMA consumer, released via tcgen05.commit), "bar" = named barrier.
 MARKED_CLASSES = {}
@@ -272,7 +270,7 @@ FENCE_ROLES = {"consumer_wait": "wait", "producer_acquire": "wait", "consumer_re
 
 def fence_classes():
     import cutlass.pipeline as cutlass_pipeline
-    import flash_attn.cute.pipeline as fa_pipeline
+    import delta_matching._fa4.pipeline as fa_pipeline
     seen = []
     for mod in (cutlass_pipeline, fa_pipeline):
         for n in dir(mod):

@@ -1,0 +1,887 @@
+{
+ "about": "Files of delta_matching carried from FlashAttention-4 (written by tools/vendor_fa4.py; see UPSTREAM.md). Paths are relative to the delta_matching package directory.",
+ "commit": "b2edfab9f8fa81205884cdc9c0b8859cd32934d3",
+ "files": {
+  "_fa4/AUTHORS": {
+   "kind": "verbatim",
+   "sha256": "4627841c206c9bf990d37cc2ecbfa778a632d85731aafb4ccb59238334d2821d",
+   "upstream": "flash_attn/cute/AUTHORS",
+   "upstream_sha256": "4627841c206c9bf990d37cc2ecbfa778a632d85731aafb4ccb59238334d2821d"
+  },
+  "_fa4/LICENSE": {
+   "kind": "verbatim",
+   "sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73",
+   "upstream": "flash_attn/cute/LICENSE",
+   "upstream_sha256": "8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73"
+  },
+  "_fa4/__init__.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "50713012c3a5e8045f368672342aea6eeeb3b3ce0968cb5639b1f158b9499487",
+   "upstream": "flash_attn/cute/__init__.py",
+   "upstream_sha256": "50713012c3a5e8045f368672342aea6eeeb3b3ce0968cb5639b1f158b9499487"
+  },
+  "_fa4/ampere_helpers.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "cadac170a7da379e27c36d044360480d710cfa88d082dad2b9decd58e4847111",
+   "upstream": "flash_attn/cute/ampere_helpers.py",
+   "upstream_sha256": "cadac170a7da379e27c36d044360480d710cfa88d082dad2b9decd58e4847111"
+  },
+  "_fa4/barrier.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "b75bde2eb22441f704f21f20310570a030b7fc22dcda01c889bd2d55dbf27588",
+   "upstream": "flash_attn/cute/barrier.py",
+   "upstream_sha256": "b75bde2eb22441f704f21f20310570a030b7fc22dcda01c889bd2d55dbf27588"
+  },
+  "_fa4/blackwell_helpers.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    11
+   ],
+   "sha256": "46d7334c6012e7451b62e6e4eddc42c66723a80fc1f85ddbf688f63928fcdf05",
+   "upstream": "flash_attn/cute/blackwell_helpers.py",
+   "upstream_sha256": "c3b80acdd7d35b1a03b7f64cd11b202cf4305c1f8894573ee492c5a178a5befa"
+  },
+  "_fa4/block_info.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    9
+   ],
+   "sha256": "6aaafdd637150cb17f2af3c2b73f52620b83e8e57e1cb57358c5238711f0c439",
+   "upstream": "flash_attn/cute/block_info.py",
+   "upstream_sha256": "9b851a1658b826c8b5d6acf1a28c2761e740dca7d161bd7248cff4330a217dff"
+  },
+  "_fa4/block_sparse_utils.py": {
+   "import_statements": 5,
+   "kind": "rewritten",
+   "lines_changed": [
+    17,
+    18,
+    19,
+    20,
+    21
+   ],
+   "sha256": "bbd065cd5e6930910055594de60e6fef1d24a3d60eedd638de9ec9374ca94d4d",
+   "upstream": "flash_attn/cute/block_sparse_utils.py",
+   "upstream_sha256": "f0ed9697e5d5ad3326d8d32b7b4dab2aa2af7c56e6f642d4de11f3175f93c896"
+  },
+  "_fa4/block_sparsity.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    10
+   ],
+   "sha256": "8ef49b640ff5cec009da7b2a6605e919274c174a6d4b9254c6b276d44576a1e2",
+   "upstream": "flash_attn/cute/block_sparsity.py",
+   "upstream_sha256": "0c283b372c896517e0ec91de56ab07fed209623cf26fc5cb7868a8be6c58a315"
+  },
+  "_fa4/bwd_accum_tile.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "600b81fe8e49d14b4775b0f2fadea2a59607e167f4e5ecdec53b3d45d4e841ee",
+   "upstream": "flash_attn/cute/bwd_accum_tile.py",
+   "upstream_sha256": "600b81fe8e49d14b4775b0f2fadea2a59607e167f4e5ecdec53b3d45d4e841ee"
+  },
+  "_fa4/cache_utils.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    20
+   ],
+   "sha256": "54cf06273b6a7595f938c6a51dd2d19a41cf0ab120fdeabdd51ff5b7576e9146",
+   "upstream": "flash_attn/cute/cache_utils.py",
+   "upstream_sha256": "6564b1d737cba98557f1faa8827804c48d8d98711e34e727c7a119b2baec5135"
+  },
+  "_fa4/compat.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "1db8c0b9d9853c4ec3e695396f16bb1beeea13efb50514244fcf196c69145a9c",
+   "upstream": "flash_attn/cute/compat.py",
+   "upstream_sha256": "1db8c0b9d9853c4ec3e695396f16bb1beeea13efb50514244fcf196c69145a9c"
+  },
+  "_fa4/config.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "1e4556e8ba6d43b85041985b516907b4cfccc4737141a10aaf4c1a842dd24bff",
+   "upstream": "flash_attn/cute/config.py",
+   "upstream_sha256": "1e4556e8ba6d43b85041985b516907b4cfccc4737141a10aaf4c1a842dd24bff"
+  },
+  "_fa4/copy_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "7babe05581e89d7ee90561004a56076c5f6b92c855c812a1fdbb428cc8f76825",
+   "upstream": "flash_attn/cute/copy_utils.py",
+   "upstream_sha256": "7babe05581e89d7ee90561004a56076c5f6b92c855c812a1fdbb428cc8f76825"
+  },
+  "_fa4/cu_blocks_kernel.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    9
+   ],
+   "sha256": "30d890de8fd52a07b3c1864fff5c88576ec199fdc8240bb1c5dc154442cb6646",
+   "upstream": "flash_attn/cute/cu_blocks_kernel.py",
+   "upstream_sha256": "aebbf862f2b90d13f3b1c50ee79ef49ce7babec7f61d37cfcd426bf2ab113a09"
+  },
+  "_fa4/cute_dsl_ptxas.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "21f0674c9f5a99d7c339092e49d5822d387b0a4673888becff1ac073cb5ac619",
+   "upstream": "flash_attn/cute/cute_dsl_ptxas.py",
+   "upstream_sha256": "21f0674c9f5a99d7c339092e49d5822d387b0a4673888becff1ac073cb5ac619"
+  },
+  "_fa4/cute_dsl_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "36f81f1ceaae2c6dd49b7d5d00a3b51bfd3333359fd2e6afcdbd186fbbb1a765",
+   "upstream": "flash_attn/cute/cute_dsl_utils.py",
+   "upstream_sha256": "36f81f1ceaae2c6dd49b7d5d00a3b51bfd3333359fd2e6afcdbd186fbbb1a765"
+  },
+  "_fa4/fa_logging.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "bc71edfa4b1cb7af64b78def09e790ff4c6fe64ab4fcf8e3d9699f44e8d3c0a0",
+   "upstream": "flash_attn/cute/fa_logging.py",
+   "upstream_sha256": "bc71edfa4b1cb7af64b78def09e790ff4c6fe64ab4fcf8e3d9699f44e8d3c0a0"
+  },
+  "_fa4/fast_math.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "7e5f822bf4d0ba36967558f3ae9a1408b410cb726c31222cd61703569d1be738",
+   "upstream": "flash_attn/cute/fast_math.py",
+   "upstream_sha256": "7e5f822bf4d0ba36967558f3ae9a1408b410cb726c31222cd61703569d1be738"
+  },
+  "_fa4/flash_bwd.py": {
+   "import_statements": 10,
+   "kind": "rewritten",
+   "lines_changed": [
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    26,
+    27,
+    28
+   ],
+   "sha256": "0869faf041cecc90187613767e489201208bdcb659b37f393666fa207669b94c",
+   "upstream": "flash_attn/cute/flash_bwd.py",
+   "upstream_sha256": "80cb6bfb436160d73b7214529f94d28b7333c98dff75a53d20552eb33645fea2"
+  },
+  "_fa4/flash_bwd_mla_dk_sm100.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    48
+   ],
+   "sha256": "c7011b5fc79965b13c48e4ff71375fffdf05a2a71b14ab3b8d88ee515e49b6ac",
+   "upstream": "flash_attn/cute/flash_bwd_mla_dk_sm100.py",
+   "upstream_sha256": "bd18ebf74f631c0593d0e1b24d50d5e911d48a25ac24b21765c85e8ebb137ab0"
+  },
+  "_fa4/flash_bwd_mla_dq_dqv_sm100.py": {
+   "import_statements": 3,
+   "kind": "rewritten",
+   "lines_changed": [
+    47,
+    48,
+    49
+   ],
+   "sha256": "f44a7b0a92a2c5d9959825dc1d34da7d83fc427a8d58d237a7aa61b1565ceeaa",
+   "upstream": "flash_attn/cute/flash_bwd_mla_dq_dqv_sm100.py",
+   "upstream_sha256": "5d4206d83f5cdc8c6a3e09b2d3173a85cd319ebb01a86123bc67d3f1a9c050ba"
+  },
+  "_fa4/flash_bwd_mla_dq_dqv_sm100_h64.py": {
+   "import_statements": 3,
+   "kind": "rewritten",
+   "lines_changed": [
+    49,
+    50,
+    51
+   ],
+   "sha256": "5c20507380af90582f2c6d0f7c7b2abc3ed14aaef09405ce30f3f7a2b2fbc061",
+   "upstream": "flash_attn/cute/flash_bwd_mla_dq_dqv_sm100_h64.py",
+   "upstream_sha256": "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89"
+  },
+  "_fa4/flash_bwd_mla_sm100.py": {
+   "import_statements": 11,
+   "kind": "rewritten",
+   "lines_changed": [
+    19,
+    25,
+    26,
+    27,
+    28,
+    29,
+    39,
+    40,
+    41,
+    43,
+    46
+   ],
+   "sha256": "34ca70a26be5a879a44c3c9f0ccc15a88271315227a554334044b27b5f618ea9",
+   "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
+   "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
+  },
+  "_fa4/flash_bwd_postprocess.py": {
+   "import_statements": 7,
+   "kind": "rewritten",
+   "lines_changed": [
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    30
+   ],
+   "sha256": "5f202cc74de291d49a77ddd1060450b71fe3615b3f50fbd1e60060436d17a0b1",
+   "upstream": "flash_attn/cute/flash_bwd_postprocess.py",
+   "upstream_sha256": "1a8bf9f93c9bc755ae443cedde2225942822a428eccc9b8c9b8e0c1a5be637a7"
+  },
+  "_fa4/flash_bwd_preprocess.py": {
+   "import_statements": 4,
+   "kind": "rewritten",
+   "lines_changed": [
+    28,
+    29,
+    31,
+    36
+   ],
+   "sha256": "2d115d7232a2a7e947a2955fa80c64c82e1727ad2b54c613eb13026e9f2ecfe3",
+   "upstream": "flash_attn/cute/flash_bwd_preprocess.py",
+   "upstream_sha256": "f31922a9ecb817923038db3addcd83a9486a8bfba2b0d74be6ee23f42256e704"
+  },
+  "_fa4/flash_bwd_sm100.py": {
+   "import_statements": 18,
+   "kind": "rewritten",
+   "lines_changed": [
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    31,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43
+   ],
+   "sha256": "efbf0339e8515def5a5156727cbbee261aed5fe6e005244391300612a164cb58",
+   "upstream": "flash_attn/cute/flash_bwd_sm100.py",
+   "upstream_sha256": "3d53f62b75a477c7129da5742d4d285443a92321a0f735fd11499b4803d160c4"
+  },
+  "_fa4/flash_bwd_sm120.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    11
+   ],
+   "sha256": "3a0bd6cdf157e08a5eae2506d793515631e824e6009c6188b6b68877ff192db8",
+   "upstream": "flash_attn/cute/flash_bwd_sm120.py",
+   "upstream_sha256": "ad2d802c97dbf654fd03724bcfa91702b18acec8518e5dd4a33f137ba238bf7d"
+  },
+  "_fa4/flash_bwd_sm90.py": {
+   "import_statements": 14,
+   "kind": "rewritten",
+   "lines_changed": [
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    29,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40
+   ],
+   "sha256": "9f02e5562b31b21295e4fe7083e8b4e9887b1ad8ff8f693e196694e4097b79f1",
+   "upstream": "flash_attn/cute/flash_bwd_sm90.py",
+   "upstream_sha256": "014172e18e0655a1b543c6541cd2302614dafbc123b859014577ae13e63e32d7"
+  },
+  "_fa4/flash_fwd.py": {
+   "import_statements": 13,
+   "kind": "rewritten",
+   "lines_changed": [
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    1247
+   ],
+   "sha256": "6a1ec3b68d135bfe1ca451d420669b55e93fca8856cf6f6c5735f0b8bc6cc37e",
+   "upstream": "flash_attn/cute/flash_fwd.py",
+   "upstream_sha256": "be6e88c7d9f122aa5ab29ff5946f6270af0b580e4403351b869f1330b71ca53c"
+  },
+  "_fa4/flash_fwd_combine.py": {
+   "import_statements": 4,
+   "kind": "rewritten",
+   "lines_changed": [
+    17,
+    18,
+    19,
+    20
+   ],
+   "sha256": "6f23cd7a1b26d5e7561dbf3cecbad956ae16e268f6a868d402d2688ce47308d1",
+   "upstream": "flash_attn/cute/flash_fwd_combine.py",
+   "upstream_sha256": "0632b05c41c725d627597b352d0d6eba704dcb3ea14c30c83ddd5e55bc422442"
+  },
+  "_fa4/flash_fwd_decode_sm100.py": {
+   "import_statements": 17,
+   "kind": "rewritten",
+   "lines_changed": [
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44
+   ],
+   "sha256": "8a9aa4af841653ac5683588e211fdd28683c848930d9ef33425c151424dd291f",
+   "upstream": "flash_attn/cute/flash_fwd_decode_sm100.py",
+   "upstream_sha256": "edaa1bffed4b00b9b64be30c1227ce7c9aaa7949536b070c386545731d37d290"
+  },
+  "_fa4/flash_fwd_mla_1cta_kb64_sm100.py": {
+   "import_statements": 11,
+   "kind": "rewritten",
+   "lines_changed": [
+    58,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    77,
+    78,
+    79
+   ],
+   "sha256": "673f678f7d8b3789851745dd033691ade70a2426c22937dc6c06402c7cf66b99",
+   "upstream": "flash_attn/cute/flash_fwd_mla_1cta_kb64_sm100.py",
+   "upstream_sha256": "cad17d87b4ace691f070f48a3f20f559d9d93b46fc019ae4a764aac203478604"
+  },
+  "_fa4/flash_fwd_mla_1cta_sm100.py": {
+   "import_statements": 13,
+   "kind": "rewritten",
+   "lines_changed": [
+    57,
+    58,
+    59,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    73,
+    83
+   ],
+   "sha256": "40e82e72b69c651ac430f2ba6c88e2d94c316a54e4ebf06d51646a361c0b5b75",
+   "upstream": "flash_attn/cute/flash_fwd_mla_1cta_sm100.py",
+   "upstream_sha256": "706cb27c9102660f13b0cf2c0ca4e168f4b13dda34c51489dc1b314c9add7b11"
+  },
+  "_fa4/flash_fwd_mla_sm100.py": {
+   "import_statements": 15,
+   "kind": "rewritten",
+   "lines_changed": [
+    21,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    46,
+    47,
+    49,
+    52
+   ],
+   "sha256": "e42fd23c48b8e1bf9a0a6ee087bbfe743d99b3c0fbe590090166a1bce457a636",
+   "upstream": "flash_attn/cute/flash_fwd_mla_sm100.py",
+   "upstream_sha256": "5af4eb9d6c5964e619718515a8783943014a3f71cb365aa48cbf955fc817406d"
+  },
+  "_fa4/flash_fwd_sm100.py": {
+   "import_statements": 20,
+   "kind": "rewritten",
+   "lines_changed": [
+    36,
+    37,
+    38,
+    39,
+    40,
+    42,
+    43,
+    49,
+    50,
+    51,
+    52,
+    58,
+    59,
+    60,
+    61,
+    64,
+    75,
+    76,
+    77,
+    78
+   ],
+   "sha256": "36a62847506703b8d0bba9660ad9e7702c7e4432c73286959f990126ca0f0bb3",
+   "upstream": "flash_attn/cute/flash_fwd_sm100.py",
+   "upstream_sha256": "acaf825d660aac1056dd71f1d918bd964097b42584fbf370fff7bc30e882a8b7"
+  },
+  "_fa4/flash_fwd_sm120.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    12
+   ],
+   "sha256": "3c1c6660e87e44edd21876c0456eb9d11edc4db06f8188965263518b8d9eb47d",
+   "upstream": "flash_attn/cute/flash_fwd_sm120.py",
+   "upstream_sha256": "abd017add69914e46f0fcfc017ad51c3d07d79fd87d15f969036ddd82bcc7da2"
+  },
+  "_fa4/flash_fwd_sm90.py": {
+   "import_statements": 16,
+   "kind": "rewritten",
+   "lines_changed": [
+    24,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    36,
+    37,
+    38,
+    39,
+    41,
+    49,
+    50,
+    51
+   ],
+   "sha256": "14ff9774811c349760c80296029eeef6bd5d6885a2515aa24007b8406c1c8aa4",
+   "upstream": "flash_attn/cute/flash_fwd_sm90.py",
+   "upstream_sha256": "c6da4474257654e9889c4ed33e1e0f9afa841c7ce2c1fe537ba437b1ed93829a"
+  },
+  "_fa4/interface.py": {
+   "import_statements": 31,
+   "kind": "rewritten",
+   "lines_changed": [
+    21,
+    22,
+    23,
+    46,
+    52,
+    53,
+    54,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70,
+    71,
+    72,
+    77,
+    78,
+    79,
+    80,
+    81,
+    82,
+    83,
+    84,
+    85,
+    86,
+    89,
+    91,
+    92,
+    1303
+   ],
+   "sha256": "f17feb48a9278b7f2e02ca2b551f993184387711afc69abf5c47fc86976a7e80",
+   "upstream": "flash_attn/cute/interface.py",
+   "upstream_sha256": "aa6598d8146949a7a33623ad1ac31e561d6523d441d5aa79e520e9681f940bee"
+  },
+  "_fa4/mask.py": {
+   "import_statements": 4,
+   "kind": "rewritten",
+   "lines_changed": [
+    13,
+    14,
+    15,
+    16
+   ],
+   "sha256": "9878c1f32b6275a75b8ba5ce1965a1610dbb7dde65d375012fb26685694f3341",
+   "upstream": "flash_attn/cute/mask.py",
+   "upstream_sha256": "7ec7481d186ba9408a44d89e8827e4717add6baf259d843e9b1f26949b600fc4"
+  },
+  "_fa4/mma_sm100_desc.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "a332e695819c5517bcaa2399c4f8dc2b60cc1d50d52707554a48c3d761784c62",
+   "upstream": "flash_attn/cute/mma_sm100_desc.py",
+   "upstream_sha256": "a332e695819c5517bcaa2399c4f8dc2b60cc1d50d52707554a48c3d761784c62"
+  },
+  "_fa4/named_barrier.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "15fc3a948333814e6c2c1742de942a94b6003d60bd5ea8e75cd201c9aa495fff",
+   "upstream": "flash_attn/cute/named_barrier.py",
+   "upstream_sha256": "15fc3a948333814e6c2c1742de942a94b6003d60bd5ea8e75cd201c9aa495fff"
+  },
+  "_fa4/pack_gqa.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    12
+   ],
+   "sha256": "e76851ebb479bf759abb6d0c342cd2696a7b0b120307cfb895a33c19a745a637",
+   "upstream": "flash_attn/cute/pack_gqa.py",
+   "upstream_sha256": "5207ea7c293e0d41cee1c160dae78b0629c87a0e5c9fed99dfa4da8113824a83"
+  },
+  "_fa4/paged_kv.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    9
+   ],
+   "sha256": "77a71d3fbacc6cafc70be364fd8e3a4219f7d08ac125da94fadb8ff000c65fa2",
+   "upstream": "flash_attn/cute/paged_kv.py",
+   "upstream_sha256": "bb7e1d904b6561d44d2174fc1a47413f533087628c386f178d8924530c8cfe3b"
+  },
+  "_fa4/pipeline.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "16a276487d7d0cb2c90a2f451ad482939b9faaaaa1453e43a1fcc7b73a187337",
+   "upstream": "flash_attn/cute/pipeline.py",
+   "upstream_sha256": "16a276487d7d0cb2c90a2f451ad482939b9faaaaa1453e43a1fcc7b73a187337"
+  },
+  "_fa4/prepare_scheduler.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    13
+   ],
+   "sha256": "2f5aa920675024ab0cb6ad7b45b971be6499a1d5c45f6076310ad40da87fa468",
+   "upstream": "flash_attn/cute/prepare_scheduler.py",
+   "upstream_sha256": "82b4a4658da693639c5a33dac9ab0339fb74f6297afd19188653c1c11fff116c"
+  },
+  "_fa4/seqlen_info.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "1a37ccada860cc51bfcdccc125066b2e9d8795212b4afcc3e6596dea8264136e",
+   "upstream": "flash_attn/cute/seqlen_info.py",
+   "upstream_sha256": "1a37ccada860cc51bfcdccc125066b2e9d8795212b4afcc3e6596dea8264136e"
+  },
+  "_fa4/sm100_hd256_2cta_fmha_backward.py": {
+   "import_statements": 4,
+   "kind": "rewritten",
+   "lines_changed": [
+    18,
+    21,
+    24,
+    25
+   ],
+   "sha256": "c5684d3c9b4e27a82a7f5b3918597176bcf567429720337a79b4165ec7bc8da2",
+   "upstream": "flash_attn/cute/sm100_hd256_2cta_fmha_backward.py",
+   "upstream_sha256": "7755fe63ef1addc1fbdb4f4037e19ccd4bae982947fc43c1768253b7ae038133"
+  },
+  "_fa4/sm100_hd256_2cta_fmha_backward_dkdvkernel.py": {
+   "import_statements": 2,
+   "kind": "rewritten",
+   "lines_changed": [
+    26,
+    37
+   ],
+   "sha256": "59001890c0a49099b4c695127cfe267e43e8b4aa6bcd25187c5a8b77fe86eceb",
+   "upstream": "flash_attn/cute/sm100_hd256_2cta_fmha_backward_dkdvkernel.py",
+   "upstream_sha256": "d69e8c9481b18fb132ec7c58cd254c716af9d7926500e5071c51b5eba3edf346"
+  },
+  "_fa4/sm100_hd256_2cta_fmha_backward_dqkernel.py": {
+   "import_statements": 4,
+   "kind": "rewritten",
+   "lines_changed": [
+    18,
+    31,
+    34,
+    35
+   ],
+   "sha256": "9fa371d46a3298b1123647b9d95ecc2dd90a7b871ad697f3aa1e82978cd1e97e",
+   "upstream": "flash_attn/cute/sm100_hd256_2cta_fmha_backward_dqkernel.py",
+   "upstream_sha256": "45bb821ec6112b1ae062556317f58f95185784c79286004870227eb81029c5a5"
+  },
+  "_fa4/softmax.py": {
+   "import_statements": 3,
+   "kind": "rewritten",
+   "lines_changed": [
+    13,
+    15,
+    16
+   ],
+   "sha256": "e30188004e53f52e43be8e6f7674fc2c490d3cd552c3179fc295c7839d124934",
+   "upstream": "flash_attn/cute/softmax.py",
+   "upstream_sha256": "aaddf3030dba7b9809c4fefae3caab22d0f22b9ecf5050601d6646aefb611a49"
+  },
+  "_fa4/tensormap_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "6fedc5d1f9d4e74e58ca6cd3d1d359331f6701a01e537626ff30827fe791a824",
+   "upstream": "flash_attn/cute/tensormap_utils.py",
+   "upstream_sha256": "6fedc5d1f9d4e74e58ca6cd3d1d359331f6701a01e537626ff30827fe791a824"
+  },
+  "_fa4/testing.py": {
+   "kept": [
+    "maybe_fake_tensor_mode",
+    "is_fake_mode"
+   ],
+   "kind": "reduced",
+   "sha256": "1eb2ddd1b88580ecf58daf7bb1f53c06820d0c22437e23c95be9888470fffc57",
+   "upstream": "flash_attn/cute/testing.py",
+   "upstream_sha256": "98ef40f06ddea3b508a216debdadb731af37df1e3dc04a0e352286c6e29826e9"
+  },
+  "_fa4/tile_scheduler.py": {
+   "import_statements": 2,
+   "kind": "rewritten",
+   "lines_changed": [
+    29,
+    30
+   ],
+   "sha256": "29a438887d6e982a884d80dbf84125b76f03d513ab82c3cda7e113cf9ea84fe0",
+   "upstream": "flash_attn/cute/tile_scheduler.py",
+   "upstream_sha256": "f3761cfe6c5ce4e9b4ac271415f1694aa9897fc9ddd5eba7df6d3a5b6488a2b3"
+  },
+  "_fa4/topk_gather_kv.py": {
+   "import_statements": 2,
+   "kind": "rewritten",
+   "lines_changed": [
+    12,
+    13
+   ],
+   "sha256": "3033478d8e648bc5d7b5912cfff1f58066567938f84944fa09562b11404f4962",
+   "upstream": "flash_attn/cute/topk_gather_kv.py",
+   "upstream_sha256": "c32e091958c122f5d205b19853ddcb26603be174c2b9c057ce567d831380d5df"
+  },
+  "_fa4/utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "ccfc64fe84a4b6bc412dc1fd36fe6f4879c7843878640bf019f9647dc5ad3e5d",
+   "upstream": "flash_attn/cute/utils.py",
+   "upstream_sha256": "ccfc64fe84a4b6bc412dc1fd36fe6f4879c7843878640bf019f9647dc5ad3e5d"
+  },
+  "_mla_kernels/_delta_matching_mla_dq.py": {
+   "import_statements": 3,
+   "kind": "patched+rewritten",
+   "lines_changed": [
+    49,
+    50,
+    51
+   ],
+   "module": "_delta_matching_mla_dq",
+   "patched_sha256": "4b9aa86d8a622c92acffeb3876226be3572c5079eed01c4437ca9495afedcd60",
+   "patches": [
+    {
+     "patch": "tools/mla_patches/_mla_dq_sm100.patch",
+     "patch_sha256": "0cb9be0a8f772db7105c0a28447d39227b66ae10ad53108b286b6f3d3468a87c",
+     "result_sha256": "4b9aa86d8a622c92acffeb3876226be3572c5079eed01c4437ca9495afedcd60"
+    }
+   ],
+   "sha256": "b3775cb449d1980c79cc400f9e89edd1c83f60d581246d19462b136528fb1c2e",
+   "upstream": "flash_attn/cute/flash_bwd_mla_dq_dqv_sm100_h64.py",
+   "upstream_sha256": "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89"
+  },
+  "_mla_kernels/_delta_matching_mla_grouped_dq.py": {
+   "import_statements": 3,
+   "kind": "patched+rewritten",
+   "lines_changed": [
+    49,
+    50,
+    51
+   ],
+   "module": "_delta_matching_mla_grouped_dq",
+   "patched_sha256": "f81a96df9c1a46e67d98ce3456cecba5760de9b55d6a082a59cc294e32b3123e",
+   "patches": [
+    {
+     "patch": "tools/mla_patches/_mla_grouped_dq_sm100.patch",
+     "patch_sha256": "2bffa1844be1edd4dac1a4a7474c04cc1e96a5ce5d383da08907cecfa4e85304",
+     "result_sha256": "f81a96df9c1a46e67d98ce3456cecba5760de9b55d6a082a59cc294e32b3123e"
+    }
+   ],
+   "sha256": "1e219b2fae53652edd2b0c7955ed0285afd7810e041b3a26b9b870867264e345",
+   "upstream": "flash_attn/cute/flash_bwd_mla_dq_dqv_sm100_h64.py",
+   "upstream_sha256": "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89"
+  },
+  "_mla_kernels/_delta_matching_mla_grouped_packed.py": {
+   "import_statements": 11,
+   "kind": "patched+rewritten",
+   "lines_changed": [
+    21,
+    27,
+    28,
+    29,
+    30,
+    31,
+    41,
+    42,
+    43,
+    45,
+    48
+   ],
+   "module": "_delta_matching_mla_grouped_packed",
+   "patched_sha256": "848ffae48a8f393e802b93ebd45d01d35f8081bf5a1b5809f35724a70e5b894e",
+   "patches": [
+    {
+     "patch": "tools/mla_patches/_mla_grouped_replay_sm100.patch",
+     "patch_sha256": "49c66c7da34dc007ead89bdfd3d100649a54a90bd00531952ffbded68a4e6325",
+     "result_sha256": "2b7475022b61643a4b833387942857f4053b80a5533b0e36d99ea13e72be361d"
+    },
+    {
+     "patch": "tools/mla_patches/_mla_grouped_packed_sm100.patch",
+     "patch_sha256": "f1cac7c6a76a3baeed8484444ef75bcfd164254d338c1a3b2f23c08104004cb4",
+     "result_sha256": "848ffae48a8f393e802b93ebd45d01d35f8081bf5a1b5809f35724a70e5b894e"
+    }
+   ],
+   "sha256": "685c03d54f3b9eea51b0e21e9ba34ad127b87b7fbb70cc743d0d13ee4f6c7561",
+   "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
+   "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
+  },
+  "_mla_kernels/_delta_matching_mla_grouped_replay.py": {
+   "import_statements": 11,
+   "kind": "patched+rewritten",
+   "lines_changed": [
+    21,
+    27,
+    28,
+    29,
+    30,
+    31,
+    41,
+    42,
+    43,
+    45,
+    48
+   ],
+   "module": "_delta_matching_mla_grouped_replay",
+   "patched_sha256": "2b7475022b61643a4b833387942857f4053b80a5533b0e36d99ea13e72be361d",
+   "patches": [
+    {
+     "patch": "tools/mla_patches/_mla_grouped_replay_sm100.patch",
+     "patch_sha256": "49c66c7da34dc007ead89bdfd3d100649a54a90bd00531952ffbded68a4e6325",
+     "result_sha256": "2b7475022b61643a4b833387942857f4053b80a5533b0e36d99ea13e72be361d"
+    }
+   ],
+   "sha256": "d27e7f70a3afaa2eae7423d6980e2b37031520f8efd39a09b844a3b5f1ba2118",
+   "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
+   "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
+  },
+  "_mla_kernels/_delta_matching_mla_replay.py": {
+   "import_statements": 13,
+   "kind": "patched+rewritten",
+   "lines_changed": [
+    19,
+    20,
+    21,
+    27,
+    28,
+    29,
+    30,
+    31,
+    41,
+    42,
+    43,
+    45,
+    48
+   ],
+   "module": "_delta_matching_mla_replay",
+   "patched_sha256": "638131eac835e38e5c1c1d159eef82c32d9dbc8e85ece334dd4f3520b2ce0318",
+   "patches": [
+    {
+     "patch": "tools/mla_patches/_mla_replay_sm100.patch",
+     "patch_sha256": "64aee8a24740bc266bd4c2b6b5f1eadaaed9956cf2581dd9c14948ca6cab252e",
+     "result_sha256": "638131eac835e38e5c1c1d159eef82c32d9dbc8e85ece334dd4f3520b2ce0318"
+    }
+   ],
+   "sha256": "4e330e263f833212e657ff2c300f956815641c1de60975fc8b935611c5d19251",
+   "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
+   "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
+  }
+ },
+ "not_carried": [
+  "flash_attn/cute/autotune.py",
+  "flash_attn/cute/bench_utils.py",
+  "flash_attn/cute/benchmark.py",
+  "flash_attn/cute/benchmark_flash_attention_fp8.py",
+  "flash_attn/cute/compute_block_sparsity.py",
+  "flash_attn/cute/sm90_config_search.py"
+ ],
+ "repository": "https://github.com/Dao-AILab/flash-attention",
+ "rewrite": [
+  [
+   "flash_attn.cute",
+   "delta_matching._fa4"
+  ]
+ ],
+ "subdirectory": "flash_attn/cute"
+}

@@ -1,74 +1,32 @@
 """Native SM100 replay and compact dQ for certified grouped sparse MLA."""
 
 from functools import lru_cache
-from hashlib import sha256
-from importlib import import_module
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
-import sys
-from tempfile import TemporaryDirectory
 from threading import Lock
 
 import torch
 
-from ._mla_fa4 import _SOURCES, _apply_patch, _bytes
+from ._mla_fa4 import _bytes, _load
 
 
 _WIDTH = 2176
-_REPLAY_PATCH = (
-    "_mla_grouped_replay_sm100.patch",
-    "2b7475022b61643a4b833387942857f4053b80a5533b0e36d99ea13e72be361d",
-)
-_PATCHES = {
-    "replay": (_REPLAY_PATCH,),
-    "packed": (_REPLAY_PATCH, (
-        "_mla_grouped_packed_sm100.patch",
-        "848ffae48a8f393e802b93ebd45d01d35f8081bf5a1b5809f35724a70e5b894e",
-    )),
-    "dq": ((
-        "_mla_grouped_dq_sm100.patch",
-        "f81a96df9c1a46e67d98ce3456cecba5760de9b55d6a082a59cc294e32b3123e",
-    ),),
+# Stored patched FA4 sources in _mla_kernels/ (see _mla_fa4.py) and their pinned digests.
+_SOURCES = {
+    "replay": ("FlashAttentionSparseMLABackwardSm100", "d27e7f70a3afaa2eae7423d6980e2b37031520f8efd39a09b844a3b5f1ba2118"),
+    "packed": ("FlashAttentionSparseMLABackwardSm100", "685c03d54f3b9eea51b0e21e9ba34ad127b87b7fbb70cc743d0d13ee4f6c7561"),
+    "dq": ("dQdQvGemmKernelH64", "1e219b2fae53652edd2b0c7955ed0285afd7810e041b3a26b9b870867264e345"),
 }
 _compile_lock = Lock()
 _kernels = {}
 
 
-@lru_cache(maxsize=len(_PATCHES))
+@lru_cache(maxsize=len(_SOURCES))
 def _source_class(kind):
-    base = "dq" if kind == "dq" else "replay"
-    module_name, class_name, _, original_sha, _ = _SOURCES[base]
-    original = import_module(f"flash_attn.cute.{module_name}")
-    source = Path(original.__file__).read_bytes()
-    if sha256(source).hexdigest() != original_sha:
-        raise RuntimeError(f"Grouped sparse MLA requires the pinned FA4 source for {module_name}")
-
-    modified = source.decode()
-    for patch_name, digest in _PATCHES[kind]:
-        patch = Path(__file__).with_name(patch_name).read_text(encoding="utf-8")
-        modified = _apply_patch(modified, patch)
-        if sha256(modified.encode()).hexdigest() != digest:
-            raise RuntimeError(f"Grouped sparse MLA patch failed validation for {patch_name}")
-
-    # CuTe reads Python source while compiling. The cache keeps its
-    # TemporaryDirectory alive along with the patched class.
-    directory = TemporaryDirectory(prefix="dm-mla-grouped-")
-    path = Path(directory.name) / "kernel.py"
-    path.write_text(modified, encoding="utf-8")
-    spec = spec_from_file_location(f"_delta_matching_mla_grouped_{kind}", path)
-    module = module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        del sys.modules[spec.name]
-        directory.cleanup()
-        raise
-    return getattr(module, class_name), directory
+    class_name, digest = _SOURCES[kind]
+    return _load(f"_delta_matching_mla_grouped_{kind}", class_name, digest)
 
 
 def _kernel(kind, args, device, banks=1):
-    from flash_attn.cute import interface as fa4
+    from delta_matching._fa4 import interface as fa4
 
     key = kind, device, banks
     kernel = _kernels.get(key)

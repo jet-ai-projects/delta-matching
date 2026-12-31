@@ -16,12 +16,18 @@ validated mode). head_dim 256 backward settings: `DM_BWD_WS_LIMIT_GB` (dS worksp
 (default `auto`).
 
 Requirements (as tested): CUDA 13.0, torch 2.14 (cu130), nvidia-cutlass-dsl 4.8.1, quack-kernels 0.6.5, apache-tvm-ffi,
-FlashAttention-4's CuTe DSL package (`flash_attn.cute`) from Dao-AILab/flash-attention at b2edfab9
-(`pip install -e flash_attn/cute`). The kernels use FA4's host plumbing; FA4 is not modified (the backward host code is
-source-patched at import), so another FA4 revision may need a re-check.
+torch-c-dlpack-ext, installed by the `sm100` extra: `DM_BUILD_SM100_ONLY=1 pip install --no-build-isolation ".[sm100]"`.
+FlashAttention-4's CuTe DSL package is carried in-tree as `delta_matching._fa4` (Dao-AILab/flash-attention at b2edfab9:
+53 files copied with only the module prefix in their import statements changed, and `testing.py` reduced to the two
+functions used; see `delta_matching/_fa4/UPSTREAM.md`), so flash-attention is not installed. An installed
+FlashAttention-4 is neither needed nor imported. The carried copy keeps FA4's logger name `flash_attn`, its
+`FLASH_ATTENTION_*` and `FA_LOG_LEVEL` variables and its default cache directory, so those are shared with an installed
+copy in the same process, while classes, kernels and cache entries are separate. The kernels use FA4's host plumbing;
+the carried FA4 is not modified (the backward host code is source-patched at first use and checked against a pinned
+digest there, before any kernel is compiled).
 
 Compile cache: set `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=1` and `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR`; entries are keyed
-on the FA4 sources, every file of this package and the compile-time env knobs.
+on the carried FA4 sources, every file of this package and the compile-time env knobs.
 
 Tests: `pytest tests/test_sm100.py tests/test_sm100_hd256.py` (Blackwell GPU; the pure-torch emulation of the numerics is
 `delta_matching/reference.py`).

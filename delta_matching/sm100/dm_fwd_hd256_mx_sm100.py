@@ -31,9 +31,9 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-import flash_attn.cute.pipeline as pipeline_custom
-from flash_attn.cute.named_barrier import NamedBarrierFwdSm100
-from flash_attn.cute import utils
+import delta_matching._fa4.pipeline as pipeline_custom
+from delta_matching._fa4.named_barrier import NamedBarrierFwdSm100
+from delta_matching._fa4 import utils
 
 from delta_matching.sm100.cute_ptx_sm100 import tmem_st_x4
 from delta_matching.sm100.cute_ptx_sm100 import ceil_f32, clock64, floor_f32, globaltimer, mbar_init, nanosleep_1us, smid, tc_commit
@@ -236,8 +236,8 @@ def gemm_qk_ptx(op, acc_tmem_addr, tCrA, tCrB, sA, sB, b_off: int = 0):
     op: the MMA op whose instruction descriptor (M, N) is used; tCrA / tCrB / sA / sB: the N=128 QK fragments and smem tensors of
     one stage; b_off: B start offset in descriptor units (16 B), e.g. 896 = key row 112 of the K-major SW128 tile (1 KiB-atom
     aligned, so the N=128 layout's LBO/SBO/swizzle stay valid for the sub-tile).  C7."""
-    from flash_attn.cute import mma_sm100_desc as sm100_desc
-    from flash_attn.cute.blackwell_helpers import i64_to_i32x2
+    from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+    from delta_matching._fa4.blackwell_helpers import i64_to_i32x2
     idesc: int = sm100_desc.mma_op_to_idesc(op)
     nk = cute.size(tCrA.shape[2])
 
@@ -750,7 +750,7 @@ class DMFwdHd256MxSm100:
 
     @cute.jit
     def load_one(self, atom, tg, ts, pipeline_kv, blk, seq):
-        from flash_attn.cute.pipeline import _make_state
+        from delta_matching._fa4.pipeline import _make_state
         st = _make_state(seq % self.kv_stage, ((seq // self.kv_stage) & 1) ^ 1)
         pipeline_kv.producer_acquire(st)
         cute.copy(atom, tg[None, blk], ts[None, st.index], tma_bar_ptr=pipeline_kv.producer_get_barrier(st))

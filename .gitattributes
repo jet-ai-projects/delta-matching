@@ -1,5 +1,3 @@
-# A space prefix marks unchanged lines in the checked-in unified diffs.
-delta_matching/_mla_*_sm100.patch whitespace=-blank-at-eol
 # Byte-exact files: their SHA-256 digests are pinned (third_party/MANIFEST.sha256, delta_matching/_fa4/MANIFEST.json,
 # delta_matching/_mla_fa4.py, delta_matching/_mla_grouped_kernels.py, tools/vendor_fa4.py). No end-of-line conversion,
 # and nothing in them is a whitespace error: upstream's lines end as upstream wrote them, and a space prefix marks

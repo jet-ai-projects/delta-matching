@@ -12,7 +12,7 @@ GLM53_FLASH_HEADS = 64
 GLM53_FLASH_LATENT_DIM = 512
 GLM53_FLASH_HEAD_DIM = 256
 GLM53_FLASH_SCALE = GLM53_FLASH_HEAD_DIM ** -0.5
-_FA4_VERSION = "4.0.0b39.dev5+gb2edfab9"
+_FA4_COMMIT = "b2edfab9f8fa81205884cdc9c0b8859cd32934d3"   # the FlashAttention-4 commit carried as delta_matching._fa4
 
 
 def sparse_mla(q, latent, indices, *, softmax_scale=GLM53_FLASH_SCALE, causal=True,

@@ -7,14 +7,16 @@ the same rank and repetition before taking the largest signed difference.
 """
 
 import argparse
-from importlib.metadata import version
+import json
 import os
+from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
 import torch
 import torch.distributed as dist
 
+import delta_matching
 from delta_matching.mla import GLM53_FLASH_HEADS, GLM53_FLASH_LATENT_DIM, GLM53_FLASH_SCALE, sparse_mla, sparse_mla_cp
 
 
@@ -23,6 +25,8 @@ TOPK = 2048
 WIDTH = TOPK + POOL - 1
 FA4_WIDTH = ((WIDTH + 127) // 128) * 128
 CHUNK = 4096
+# FlashAttention-4 is carried in-tree as delta_matching._fa4: report the commit its manifest records
+FA4_COMMIT = json.loads((Path(delta_matching.__file__).parent / "_fa4" / "MANIFEST.json").read_text())["commit"]
 
 
 def selected_tokens(length, device, seed, *, positions=None):
@@ -52,7 +56,7 @@ def selected_tokens(length, device, seed, *, positions=None):
 
 
 def benchmark(length, iterations, warmup, seed, *, grouped=False):
-    from flash_attn.cute.interface import flash_attn_func
+    from delta_matching._fa4.interface import flash_attn_func
 
     rng = torch.Generator(device="cuda").manual_seed(seed)
     q = torch.randn((1, length, GLM53_FLASH_HEADS, GLM53_FLASH_LATENT_DIM),
@@ -133,7 +137,7 @@ def zigzag_inputs(length, rank, size, device, seed):
 class _StockBF16CP(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, latent, selected, group, rank, size):
-        from flash_attn.cute.interface import _flash_attn_fwd
+        from delta_matching._fa4.interface import _flash_attn_fwd
         from delta_matching._mla_cp import _remap_ids
 
         if size > 1:
@@ -154,7 +158,7 @@ class _StockBF16CP(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout):
-        from flash_attn.cute.interface import _flash_attn_bwd_sparse_mla
+        from delta_matching._fa4.interface import _flash_attn_bwd_sparse_mla
 
         q, shared, indices, out, lse, out_lo = ctx.saved_tensors
         size = ctx.size
@@ -217,7 +221,7 @@ def run_cp(args, device):
         group = dist.group.WORLD
         rank, size = dist.get_rank(group), dist.get_world_size(group)
         if rank == 0:
-            print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, FA4 {version('flash-attn-4')}, CP{size}")
+            print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, FA4 {FA4_COMMIT[:9]} (in-tree), CP{size}")
             print("| Global tokens | BF16 step (ms) | FP8 step (ms) | Paired speedup | BF16 peak (bytes) | "
                   "FP8 peak (bytes) | Largest matched peak delta (bytes) |")
             print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: |", flush=True)
@@ -265,7 +269,7 @@ def main():
         run_cp(args, device)
         return
 
-    print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, FA4 {version('flash-attn-4')}")
+    print(f"{torch.cuda.get_device_name()}, PyTorch {torch.__version__}, FA4 {FA4_COMMIT[:9]} (in-tree)")
     print("| Tokens | BF16 step (ms) | FP8 step (ms) | Paired speedup | BF16 peak (bytes) | FP8 peak (bytes) |")
     print("| ---: | ---: | ---: | ---: | ---: | ---: |")
     for length in args.lengths:

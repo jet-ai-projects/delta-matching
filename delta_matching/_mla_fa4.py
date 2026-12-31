@@ -1,95 +1,52 @@
-"""Compile the two MLA specializations against the pinned FA4 sources."""
+"""Compile the two MLA specializations from the stored, patched FA4 sources."""
 
 from functools import lru_cache
 from hashlib import sha256
-from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-import re
 import sys
-from tempfile import TemporaryDirectory
 from threading import Lock
 
 import torch
 
 
-# Both preimages and results are fixed so a different FA4 checkout cannot
-# silently compile a different ABI or attention kernel.
+# _mla_kernels/ holds FA4's sources with the sparse MLA patches applied, derived by tools/vendor_fa4.py from the
+# pinned FA4 commit and tools/mla_patches/. Their digests are fixed so a different file cannot silently compile a
+# different ABI or attention kernel.
+_KERNEL_DIR = Path(__file__).absolute().parent / "_mla_kernels"
 _SOURCES = {
-    "replay": (
-        "flash_bwd_mla_sm100", "FlashAttentionSparseMLABackwardSm100", "_mla_replay_sm100.patch",
-        "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a",
-        "638131eac835e38e5c1c1d159eef82c32d9dbc8e85ece334dd4f3520b2ce0318",
-    ),
-    "dq": (
-        "flash_bwd_mla_dq_dqv_sm100_h64", "dQdQvGemmKernelH64", "_mla_dq_sm100.patch",
-        "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89",
-        "4b9aa86d8a622c92acffeb3876226be3572c5079eed01c4437ca9495afedcd60",
-    ),
+    "replay": ("FlashAttentionSparseMLABackwardSm100", "4e330e263f833212e657ff2c300f956815641c1de60975fc8b935611c5d19251"),
+    "dq": ("dQdQvGemmKernelH64", "b3775cb449d1980c79cc400f9e89edd1c83f60d581246d19462b136528fb1c2e"),
 }
-_HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@")
 _compile_lock = Lock()
 _kernels = {}
 
 
-def _apply_patch(source, patch):
-    """Apply the checked-in unified diff at its exact source line numbers."""
-    original = source.splitlines(keepends=True)
-    result = []
-    cursor = 0
-    for line in patch.splitlines(keepends=True)[2:]:
-        kind, payload = line[0], line[1:]
-        if kind == "@":
-            hunk = _HUNK.match(line)
-            if hunk is None:
-                raise RuntimeError("Invalid sparse MLA patch hunk")
-            start = int(hunk[1]) - 1
-            result.extend(original[cursor:start])
-            cursor = start
-        elif kind == "+":
-            result.append(payload)
-        elif kind in (" ", "-"):
-            if cursor >= len(original) or original[cursor] != payload:
-                raise RuntimeError("Pinned FA4 source does not match the sparse MLA patch")
-            if kind == " ":
-                result.append(payload)
-            cursor += 1
-        else:
-            raise RuntimeError("Invalid sparse MLA patch line")
-    return "".join(result + original[cursor:])
-
-
-@lru_cache(maxsize=2)
-def _source_class(kind):
-    module_name, class_name, patch_name, original_sha, result_sha = _SOURCES[kind]
-    original = import_module(f"flash_attn.cute.{module_name}")
-    source = Path(original.__file__).read_bytes()
-    if sha256(source).hexdigest() != original_sha:
-        raise RuntimeError(f"Sparse MLA requires the pinned FA4 source for {module_name}")
-    patch = Path(__file__).with_name(patch_name).read_text(encoding="utf-8")
-    modified = _apply_patch(source.decode(), patch)
-    if sha256(modified.encode()).hexdigest() != result_sha:
-        raise RuntimeError(f"Sparse MLA patch failed validation for {module_name}")
-
-    # CuTe reads the source of decorated functions during compilation.
-    # Keep the isolated source file alive for the lifetime of the cached class.
-    directory = TemporaryDirectory(prefix="dm-mla-")
-    path = Path(directory.name) / "kernel.py"
-    path.write_text(modified, encoding="utf-8")
-    spec = spec_from_file_location(f"_delta_matching_mla_{kind}", path)
+def _load(module_name, class_name, digest):
+    """Load a stored kernel source as the module its kernel symbols name, and return the class and the file."""
+    path = _KERNEL_DIR / f"{module_name}.py"
+    if sha256(path.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f"Sparse MLA kernel source {path.name} does not match its pinned digest")
+    # CuTe reads the source of decorated functions from this file during compilation.
+    spec = spec_from_file_location(module_name, path)
     module = module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
         del sys.modules[spec.name]
-        directory.cleanup()
         raise
-    return getattr(module, class_name), directory
+    return getattr(module, class_name), path
+
+
+@lru_cache(maxsize=2)
+def _source_class(kind):
+    class_name, digest = _SOURCES[kind]
+    return _load(f"_delta_matching_mla_{kind}", class_name, digest)
 
 
 def _kernel(kind, args, device, width, causal=False, packed=False):
-    from flash_attn.cute import interface as fa4
+    from delta_matching._fa4 import interface as fa4
 
     key = kind, device, width, causal, packed
     kernel = _kernels.get(key)

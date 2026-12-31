@@ -11,8 +11,8 @@ loop inside the CTA), dQ kernel (queries on rows).  Deterministic by constructio
 import threading
 
 import torch
-from flash_attn.cute import cache_utils
-from flash_attn.cute.cute_dsl_utils import to_cute_tensor
+from delta_matching._fa4 import cache_utils
+from delta_matching._fa4.cute_dsl_utils import to_cute_tensor
 import cutlass.cute as cute
 from cutlass import Int32
 
@@ -50,7 +50,7 @@ def _cache():
 
 
 def _fake():
-    from flash_attn.cute.testing import is_fake_mode
+    from delta_matching._fa4.testing import is_fake_mode
     return is_fake_mode()
 
 

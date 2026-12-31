@@ -10,9 +10,9 @@ import os
 
 import torch
 import cutlass.cute as cute
-from flash_attn.cute import cache_utils
-from flash_attn.cute.cute_dsl_utils import to_cute_tensor
-from flash_attn.cute.testing import is_fake_mode
+from delta_matching._fa4 import cache_utils
+from delta_matching._fa4.cute_dsl_utils import to_cute_tensor
+from delta_matching._fa4.testing import is_fake_mode
 
 from .dm_fwd_hd256_mx_sm100 import DMFwdHd256MxSm100
 

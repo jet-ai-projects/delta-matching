@@ -25,7 +25,7 @@ from cutlass import Int32, Int64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-import flash_attn.cute.flash_bwd_postprocess as fa_postprocess
+import delta_matching._fa4.flash_bwd_postprocess as fa_postprocess
 from delta_matching.sm100 import launch_cache_sm100
 from delta_matching.sm100.cute_ptx_sm100 import fence_proxy_async_global, ld_shared_b32, poll_acquire_ge_or_trap, st_shared_b32
 
@@ -164,7 +164,7 @@ class DqConvertHd128(PatchedPostprocess):
 
 
 def make_compile_cache():
-    from flash_attn.cute import cache_utils
+    from delta_matching._fa4 import cache_utils
     from .compile_cache_sm100 import fingerprint
     if cache_utils.CUTE_DSL_CACHE_ENABLED:
         return cache_utils.JITPersistentCache(cache_utils.get_cache_path() / "dm_sm100" / fingerprint() / "tconv")
@@ -180,7 +180,7 @@ def compile_converter(key):
     Fake-tensor compile (mirrors interface._compile_bwd_postprocess, dense only) +
     the readiness tensor.
     """
-    from flash_attn.cute.interface import make_fake_bwd_tensors
+    from delta_matching._fa4.interface import make_fake_bwd_tensors
     (dtype, hdim, block_size, num_threads, atom_layout, swap_ab, use_2cta_instrs, cluster_size, arch, hdim_multiple_of,
      accum_order, dm_causal, dm_ctn) = key
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = \
@@ -219,3 +219,11 @@ def convert_dq_tail(sem, accum, output, scale, cu_seqlens, seqused, arch, dtype,
         seqlen_k = output.shape[1] if seqlen_k is None else seqlen_k
         key_tiles = (seqlen_k + dm_ctn - 1) // dm_ctn
         launch(accum, output, scale, None, None, None, None, sem, queue, key_tiles)
+
+
+# The patched postprocess text is pinned (FA4's flash_bwd_postprocess.py at the carried commit with the patch above):
+# a change of either must fail when this module is first imported (at first use), before anything is compiled from it.
+import hashlib  # noqa: E402
+PATCHED_SHA256 = "b7cb4d1d8fda155ac581ce9ed6826d0a95fa33a1f468cc2f2e84a167d65598ca"
+if hashlib.sha256(PATCHED_SOURCE.encode()).hexdigest() != PATCHED_SHA256:
+    raise RuntimeError("tailconv: the patched FA4 postprocess is not the pinned text (FA4 source changed?)")

@@ -14,7 +14,7 @@ def _shapes(q_tokens, k_tokens):
 @pytest.mark.parametrize("q_tokens,k_tokens", [(768, 384), (384, 768)])
 def test_dq_tail_dispatch_uses_key_length(q_tokens, k_tokens, monkeypatch):
     import cutlass.cute as cute
-    from flash_attn.cute import cache_utils
+    from delta_matching._fa4 import cache_utils
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     from delta_matching.sm100 import attention_bwd_dq_convert_hd128_sm100 as tail

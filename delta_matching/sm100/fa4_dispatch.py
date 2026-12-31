@@ -2,7 +2,7 @@
 
 from types import FunctionType
 
-import flash_attn.cute.interface as fi
+import delta_matching._fa4.interface as fi
 
 
 def _bind(function, namespace):

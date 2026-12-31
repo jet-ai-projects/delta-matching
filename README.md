@@ -92,12 +92,18 @@ It uses causal zigzag self-attention with grouped-query heads at dimensions 128
 and 256 on Hopper SM90 and Blackwell SM100.
 
 For a Blackwell-only installation, build the Python package without the Hopper
-extension. See the [SM100 build guide](delta_matching/sm100/README.md) for the
-CuTe DSL and FlashAttention runtime requirements. The context-parallel path was
-tested with PyTorch 2.15.0+cu132 on both architectures.
+extension; the `sm100` extra installs the CuTe DSL runtime (nvidia-cutlass-dsl,
+quack-kernels, apache-tvm-ffi, torch-c-dlpack-ext). FlashAttention-4's CuTe
+package is carried in-tree as `delta_matching._fa4`, so flash-attention is not
+installed. See the [SM100 build guide](delta_matching/sm100/README.md). The
+context-parallel path was tested with PyTorch 2.15.0+cu132 on both architectures.
+The carried modules are isolated from an installed flash-attn-4, but installing
+one normally (with its dependencies) can still move the shared nvidia-cutlass-dsl
+and quack-kernels: flash-attn-4 leaves both unbounded, and pip does not enforce
+pins that live only inside this package's `sm100` extra.
 
 ```bash
-DM_BUILD_SM100_ONLY=1 python -m pip install --no-build-isolation .
+DM_BUILD_SM100_ONLY=1 python -m pip install --no-build-isolation ".[sm100]"
 ```
 
 Select the CUDA device for each rank before initializing NCCL and calling the
@@ -200,12 +206,13 @@ output = sparse_mla_cp(local_queries, local_latent, selected_global, group=cp_gr
 ```
 
 The tested GB200 environment used PyTorch 2.15.0+cu132, Triton 3.9.0, CUTLASS
-DSL 4.8.1 and the pinned FlashAttention-4 source below. The local CuTe
-specializations verify the pinned sources and patched results before
-compiling.
+DSL 4.8.1 and FlashAttention-4 at commit b2edfab9, which is carried in-tree
+(`delta_matching/_fa4`). The local CuTe specializations are FlashAttention-4's
+sources with the patches in `tools/mla_patches/` applied, stored in
+`delta_matching/_mla_kernels/`; they are checked against their pinned digests
+before compiling.
 
 ```sh
-pip install "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@b2edfab9f8fa81205884cdc9c0b8859cd32934d3#subdirectory=flash_attn/cute"
 python -m pytest tests/test_mla.py tests/test_mla_gain.py tests/test_mla_grouped.py tests/test_mla_grouped_indices.py tests/test_mla_cp.py
 python -m benchmarks.bench_sparse_mla --grouped --lengths 32768 65536 131072
 torchrun --standalone --nproc-per-node=2 -m benchmarks.bench_sparse_mla \
@@ -255,11 +262,14 @@ The Python-side knobs are read once, when `delta_matching` is imported, so set t
 csrc/               the CUDA / C++ sources (torch library `delta_matching`: fwd_fp8, bwd_fp8, bwd_fp8_t, delta_fp8, twin_pi,
                     build flags); csrc/README.md maps the files and the development tags in their comments
 delta_matching/     the package: attn (the API route), core (loader, block contract, matched delta, input contract, plain
-                    route), split (long-context head groups), producers / quant / doq / twins (Triton quantizers), jit, _buildcfg
+                    route), split (long-context head groups), producers / quant / doq / twins (Triton quantizers), jit, _buildcfg;
+                    sm100/ (the Blackwell CuTe DSL kernels); _fa4/ (FlashAttention-4's CuTe package, carried: see
+                    _fa4/UPSTREAM.md); _mla_kernels/ (FlashAttention-4's sparse MLA kernels with tools/mla_patches applied)
 tests/              pytest; benchmarks/bench.py
 third_party/        the pinned flash-attention `hopper/` headers and CUTLASS `include/` that the Hopper build compiles
                     against (unmodified copies, listed with their digests in MANIFEST.sha256)
-tools/              vendor_hopper_headers.py: re-derives or checks third_party/ from an upstream checkout
+tools/              vendor_hopper_headers.py: re-derives or checks third_party/ from an upstream checkout; vendor_fa4.py:
+                    re-derives or checks delta_matching/_fa4 and _mla_kernels (from the patches in mla_patches/)
 ```
 
 ## Numerics identity
@@ -273,7 +283,8 @@ flash-attention commit, and the path and variant flag (`bf16_dp`) of the library
 
 Apache License 2.0 (see `LICENSE` and `NOTICE`). Parts of `csrc/` are adapted from FlashAttention-3 and keep its
 copyright notice: those portions stay under flash-attention's BSD 3-Clause license, and the kernels build against
-flash-attention and CUTLASS, both BSD 3-Clause (license texts in `THIRD_PARTY_NOTICES.md`).
+flash-attention and CUTLASS, both BSD 3-Clause (license texts in `THIRD_PARTY_NOTICES.md`). `delta_matching/_fa4` carries
+FlashAttention-4's CuTe package under its BSD 3-Clause license, with its `LICENSE` and `AUTHORS`.
 
 
 ## Citation
