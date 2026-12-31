@@ -17,7 +17,7 @@ import torch
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from delta_matching._quack.compile_utils import make_fake_tensor as fake_tensor
 from delta_matching._fa4.cache_utils import get_jit_cache
 from delta_matching._fa4.testing import is_fake_mode
 from delta_matching._fa4.config import (

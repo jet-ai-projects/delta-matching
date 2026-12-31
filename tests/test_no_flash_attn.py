@@ -1,12 +1,15 @@
-"""delta_matching needs no flash-attention: FlashAttention-4's CuTe package is carried in-tree as delta_matching._fa4.
+"""delta_matching needs no flash-attention and no quack: FlashAttention-4's CuTe package and the parts of quack it uses
+are carried in-tree as delta_matching._fa4 and delta_matching._quack.
 
-  test_no_flash_attn_import_statements  static, runs everywhere: no import statement of the package names flash_attn
-      (this covers the imports inside functions, which importing a module does not execute).
-  test_imports_without_flash_attn       in a fresh interpreter in which every import of flash_attn fails (the block is
-      installed before any other import), every module of delta_matching that used FlashAttention-4 imports, the stored
+  test_no_flash_attn_or_quack_import_statements  static, runs everywhere: no import statement of the package names
+      flash_attn or quack (this covers the imports inside functions, which importing a module does not execute).
+  test_imports_without_flash_attn       in a fresh interpreter in which every import of flash_attn and every import of
+      quack fails (both blocks are installed before any other import, so an import of the real quack fails whether or
+      not it is installed), every module of delta_matching that used FlashAttention-4 or quack imports, the stored
       sparse-MLA kernel sources load under their module names, the sparse-MLA forward entry point passes its check of
       the in-tree copy, and an existing CPU-only fake-tensor compile path runs
-      (test_sm100_hd128_rectangular.py::test_dq_tail_dispatch_uses_key_length).  Skipped without the sm100 runtime.
+      (test_sm100_hd128_rectangular.py::test_dq_tail_dispatch_uses_key_length); afterwards no module of flash_attn or
+      of quack is loaded.  Skipped without the sm100 runtime.
   test_carried_copy_matches_manifest    tools/vendor_fa4.py --check (no upstream checkout needed) passes for the
       delta_matching package this interpreter imports.
 """
@@ -19,11 +22,13 @@ import sys
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNTIME = ("cutlass", "quack", "tvm_ffi")   # import names of the sm100 extra that delta_matching._fa4 needs
+RUNTIME = ("cutlass", "tvm_ffi")   # import names of the sm100 extra that the carried code needs
+OLD = ("flash_attn", "quack")       # the top-level packages that no import statement of the package may name
 
 # every module of delta_matching that imported flash_attn.cute before it was carried in-tree, and the entry points
 MODULES = (
     "delta_matching._fa4",
+    "delta_matching._quack",
     "delta_matching._mla_fa4",
     "delta_matching._mla_grouped_kernels",
     "delta_matching._mla_sm100",
@@ -52,7 +57,8 @@ MODULES = (
 
 CHILD = """
 import sys
-sys.modules["flash_attn"] = None   # from here on, any import of flash_attn or flash_attn.cute raises
+sys.modules["flash_attn"] = None   # from here on, any import of flash_attn or flash_attn.cute raises,
+sys.modules["quack"] = None        # and any import of quack or quack.* (quack-kernels), installed or not
 import importlib
 import os
 
@@ -96,6 +102,8 @@ rc = pytest.main(["-q", "-p", "no:cacheprovider",
                   {test!r} + "::test_dq_tail_dispatch_uses_key_length"], plugins=[seen])
 left = sorted(m for m, v in sys.modules.items() if v is not None and (m == "flash_attn" or m.startswith("flash_attn.")))
 assert not left, left
+left = sorted(m for m, v in sys.modules.items() if v is not None and (m == "quack" or m.startswith("quack.")))
+assert not left, left
 assert int(rc) == 0 and seen.passed >= 1 and not seen.other, (int(rc), seen.passed, seen.other)
 """
 
@@ -104,7 +112,7 @@ def _package():
     return os.path.realpath(importlib.util.find_spec("delta_matching").submodule_search_locations[0])
 
 
-def test_no_flash_attn_import_statements():
+def test_no_flash_attn_or_quack_import_statements():
     bad = []
     for dp, _, fn in os.walk(_package()):
         for f in fn:
@@ -115,7 +123,7 @@ def test_no_flash_attn_import_statements():
                 for node in ast.walk(tree):
                     names = [node.module or ""] if isinstance(node, ast.ImportFrom) and node.level == 0 else \
                         [a.name for a in node.names] if isinstance(node, ast.Import) else []
-                    bad += [f"{path}:{node.lineno}: {n}" for n in names if n == "flash_attn" or n.startswith("flash_attn.")]
+                    bad += [f"{path}:{node.lineno}: {n}" for n in names if n.split(".")[0] in OLD]
     assert not bad, bad
 
 

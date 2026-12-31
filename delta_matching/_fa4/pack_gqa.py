@@ -8,7 +8,7 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
 
 
-from quack import layout_utils
+from delta_matching._quack import layout_utils
 import delta_matching._fa4.utils as utils
 
 

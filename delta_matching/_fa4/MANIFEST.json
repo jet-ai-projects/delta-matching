@@ -1,5 +1,5 @@
 {
- "about": "Files of delta_matching carried from FlashAttention-4 (written by tools/vendor_fa4.py; see UPSTREAM.md). Paths are relative to the delta_matching package directory.",
+ "about": "Files of delta_matching carried from FlashAttention-4 and quack (written by tools/vendor_fa4.py; see _fa4/UPSTREAM.md and _quack/UPSTREAM.md). Paths are relative to the delta_matching package directory.",
  "commit": "b2edfab9f8fa81205884cdc9c0b8859cd32934d3",
  "files": {
   "_fa4/AUTHORS": {
@@ -59,16 +59,17 @@
    "upstream_sha256": "9b851a1658b826c8b5d6acf1a28c2761e740dca7d161bd7248cff4330a217dff"
   },
   "_fa4/block_sparse_utils.py": {
-   "import_statements": 5,
+   "import_statements": 6,
    "kind": "rewritten",
    "lines_changed": [
+    14,
     17,
     18,
     19,
     20,
     21
    ],
-   "sha256": "bbd065cd5e6930910055594de60e6fef1d24a3d60eedd638de9ec9374ca94d4d",
+   "sha256": "0494f03e27f35a225e195bfd10717f6ac45f57014c4cd12b6437efe30947d832",
    "upstream": "flash_attn/cute/block_sparse_utils.py",
    "upstream_sha256": "f0ed9697e5d5ad3326d8d32b7b4dab2aa2af7c56e6f642d4de11f3175f93c896"
   },
@@ -167,9 +168,10 @@
    "upstream_sha256": "7e5f822bf4d0ba36967558f3ae9a1408b410cb726c31222cd61703569d1be738"
   },
   "_fa4/flash_bwd.py": {
-   "import_statements": 10,
+   "import_statements": 12,
    "kind": "rewritten",
    "lines_changed": [
+    17,
     18,
     19,
     20,
@@ -177,11 +179,12 @@
     22,
     23,
     24,
+    25,
     26,
     27,
     28
    ],
-   "sha256": "0869faf041cecc90187613767e489201208bdcb659b37f393666fa207669b94c",
+   "sha256": "becd5ff5b07d15dada3ffeb7329c03ac989dc5cb7d207afa27b4a76da7a3f66b",
    "upstream": "flash_attn/cute/flash_bwd.py",
    "upstream_sha256": "80cb6bfb436160d73b7214529f94d28b7333c98dff75a53d20552eb33645fea2"
   },
@@ -220,9 +223,10 @@
    "upstream_sha256": "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89"
   },
   "_fa4/flash_bwd_mla_sm100.py": {
-   "import_statements": 11,
+   "import_statements": 12,
    "kind": "rewritten",
    "lines_changed": [
+    17,
     19,
     25,
     26,
@@ -235,43 +239,50 @@
     43,
     46
    ],
-   "sha256": "34ca70a26be5a879a44c3c9f0ccc15a88271315227a554334044b27b5f618ea9",
+   "sha256": "ab487208c25d1a061df4cc2c4b0ac3372f3a7ac263569cd96b184e0e0ccbdc39",
    "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
    "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
   },
   "_fa4/flash_bwd_postprocess.py": {
-   "import_statements": 7,
+   "import_statements": 11,
    "kind": "rewritten",
    "lines_changed": [
+    18,
+    19,
+    20,
     22,
     23,
     24,
     25,
     26,
     27,
+    29,
     30
    ],
-   "sha256": "5f202cc74de291d49a77ddd1060450b71fe3615b3f50fbd1e60060436d17a0b1",
+   "sha256": "48ab1adae05c3ce60a39ce5a59ce772940a0ccc31de7c85d53f4d800d543a021",
    "upstream": "flash_attn/cute/flash_bwd_postprocess.py",
    "upstream_sha256": "1a8bf9f93c9bc755ae443cedde2225942822a428eccc9b8c9b8e0c1a5be637a7"
   },
   "_fa4/flash_bwd_preprocess.py": {
-   "import_statements": 4,
+   "import_statements": 6,
    "kind": "rewritten",
    "lines_changed": [
+    26,
     28,
     29,
+    30,
     31,
     36
    ],
-   "sha256": "2d115d7232a2a7e947a2955fa80c64c82e1727ad2b54c613eb13026e9f2ecfe3",
+   "sha256": "3a0929a5184054947b8a7bef0e7c0e84b46b274363974fd1b330d370777349a6",
    "upstream": "flash_attn/cute/flash_bwd_preprocess.py",
    "upstream_sha256": "f31922a9ecb817923038db3addcd83a9486a8bfba2b0d74be6ee23f42256e704"
   },
   "_fa4/flash_bwd_sm100.py": {
-   "import_statements": 18,
+   "import_statements": 20,
    "kind": "rewritten",
    "lines_changed": [
+    18,
     19,
     20,
     21,
@@ -283,6 +294,7 @@
     27,
     28,
     29,
+    30,
     31,
     38,
     39,
@@ -291,7 +303,7 @@
     42,
     43
    ],
-   "sha256": "efbf0339e8515def5a5156727cbbee261aed5fe6e005244391300612a164cb58",
+   "sha256": "492d69e1e1757f24e21e53b159b5389d046384e7ad288e0d93038e2f2ac31f23",
    "upstream": "flash_attn/cute/flash_bwd_sm100.py",
    "upstream_sha256": "3d53f62b75a477c7129da5742d4d285443a92321a0f735fd11499b4803d160c4"
   },
@@ -306,9 +318,13 @@
    "upstream_sha256": "ad2d802c97dbf654fd03724bcfa91702b18acec8518e5dd4a33f137ba238bf7d"
   },
   "_fa4/flash_bwd_sm90.py": {
-   "import_statements": 14,
+   "import_statements": 19,
    "kind": "rewritten",
    "lines_changed": [
+    15,
+    16,
+    17,
+    18,
     21,
     22,
     23,
@@ -316,6 +332,7 @@
     25,
     26,
     27,
+    28,
     29,
     35,
     36,
@@ -324,14 +341,16 @@
     39,
     40
    ],
-   "sha256": "9f02e5562b31b21295e4fe7083e8b4e9887b1ad8ff8f693e196694e4097b79f1",
+   "sha256": "e3ab873d161d423794ed54728af6741ae70878f11260ed9a3cad07edb7b7bdb1",
    "upstream": "flash_attn/cute/flash_bwd_sm90.py",
    "upstream_sha256": "014172e18e0655a1b543c6541cd2302614dafbc123b859014577ae13e63e32d7"
   },
   "_fa4/flash_fwd.py": {
-   "import_statements": 13,
+   "import_statements": 15,
    "kind": "rewritten",
    "lines_changed": [
+    23,
+    24,
     26,
     27,
     28,
@@ -346,27 +365,29 @@
     37,
     1247
    ],
-   "sha256": "6a1ec3b68d135bfe1ca451d420669b55e93fca8856cf6f6c5735f0b8bc6cc37e",
+   "sha256": "7f607f715294dd101d51299947954eabc10d7f58efc107ee6055243c3a6a9b16",
    "upstream": "flash_attn/cute/flash_fwd.py",
    "upstream_sha256": "be6e88c7d9f122aa5ab29ff5946f6270af0b580e4403351b869f1330b71ca53c"
   },
   "_fa4/flash_fwd_combine.py": {
-   "import_statements": 4,
+   "import_statements": 5,
    "kind": "rewritten",
    "lines_changed": [
+    15,
     17,
     18,
     19,
     20
    ],
-   "sha256": "6f23cd7a1b26d5e7561dbf3cecbad956ae16e268f6a868d402d2688ce47308d1",
+   "sha256": "b8f934fd4a8aaa2cdef29cb9dd735f9d63a00123a213722ff2d8a8ae3aa50285",
    "upstream": "flash_attn/cute/flash_fwd_combine.py",
    "upstream_sha256": "0632b05c41c725d627597b352d0d6eba704dcb3ea14c30c83ddd5e55bc422442"
   },
   "_fa4/flash_fwd_decode_sm100.py": {
-   "import_statements": 17,
+   "import_statements": 18,
    "kind": "rewritten",
    "lines_changed": [
+    26,
     28,
     29,
     30,
@@ -385,7 +406,7 @@
     43,
     44
    ],
-   "sha256": "8a9aa4af841653ac5683588e211fdd28683c848930d9ef33425c151424dd291f",
+   "sha256": "aaf099ec819cd513a715f0c02ca61ca844beeb3c3493f129de95d86d91a055b4",
    "upstream": "flash_attn/cute/flash_fwd_decode_sm100.py",
    "upstream_sha256": "edaa1bffed4b00b9b64be30c1227ce7c9aaa7949536b070c386545731d37d290"
   },
@@ -410,9 +431,10 @@
    "upstream_sha256": "cad17d87b4ace691f070f48a3f20f559d9d93b46fc019ae4a764aac203478604"
   },
   "_fa4/flash_fwd_mla_1cta_sm100.py": {
-   "import_statements": 13,
+   "import_statements": 14,
    "kind": "rewritten",
    "lines_changed": [
+    55,
     57,
     58,
     59,
@@ -427,14 +449,15 @@
     73,
     83
    ],
-   "sha256": "40e82e72b69c651ac430f2ba6c88e2d94c316a54e4ebf06d51646a361c0b5b75",
+   "sha256": "9dfbc728a35bf674f942ee9701528ee33564bf2519a697d088cc8c17f08c902b",
    "upstream": "flash_attn/cute/flash_fwd_mla_1cta_sm100.py",
    "upstream_sha256": "706cb27c9102660f13b0cf2c0ca4e168f4b13dda34c51489dc1b314c9add7b11"
   },
   "_fa4/flash_fwd_mla_sm100.py": {
-   "import_statements": 15,
+   "import_statements": 16,
    "kind": "rewritten",
    "lines_changed": [
+    19,
     21,
     27,
     28,
@@ -451,14 +474,15 @@
     49,
     52
    ],
-   "sha256": "e42fd23c48b8e1bf9a0a6ee087bbfe743d99b3c0fbe590090166a1bce457a636",
+   "sha256": "71d26be150bf4523c2f04b68734e4dd7bd9b2a19b9536306fb00c34b5eb0f2bc",
    "upstream": "flash_attn/cute/flash_fwd_mla_sm100.py",
    "upstream_sha256": "5af4eb9d6c5964e619718515a8783943014a3f71cb365aa48cbf955fc817406d"
   },
   "_fa4/flash_fwd_sm100.py": {
-   "import_statements": 20,
+   "import_statements": 22,
    "kind": "rewritten",
    "lines_changed": [
+    34,
     36,
     37,
     38,
@@ -474,13 +498,14 @@
     59,
     60,
     61,
+    63,
     64,
     75,
     76,
     77,
     78
    ],
-   "sha256": "36a62847506703b8d0bba9660ad9e7702c7e4432c73286959f990126ca0f0bb3",
+   "sha256": "ccc893b2d341a1c3732eb832b104fa16df4c3d07cdb0d8d1432b0e93ed71496b",
    "upstream": "flash_attn/cute/flash_fwd_sm100.py",
    "upstream_sha256": "acaf825d660aac1056dd71f1d918bd964097b42584fbf370fff7bc30e882a8b7"
   },
@@ -495,9 +520,12 @@
    "upstream_sha256": "abd017add69914e46f0fcfc017ad51c3d07d79fd87d15f969036ddd82bcc7da2"
   },
   "_fa4/flash_fwd_sm90.py": {
-   "import_statements": 16,
+   "import_statements": 20,
    "kind": "rewritten",
    "lines_changed": [
+    20,
+    21,
+    22,
     24,
     26,
     27,
@@ -510,19 +538,21 @@
     37,
     38,
     39,
+    40,
     41,
     49,
     50,
     51
    ],
-   "sha256": "14ff9774811c349760c80296029eeef6bd5d6885a2515aa24007b8406c1c8aa4",
+   "sha256": "c99e6ec4a2d8b05015f64e0a62b42d08b6fa8d8ebbcd92557effb59e2c8e5f0c",
    "upstream": "flash_attn/cute/flash_fwd_sm90.py",
    "upstream_sha256": "c6da4474257654e9889c4ed33e1e0f9afa841c7ce2c1fe537ba437b1ed93829a"
   },
   "_fa4/interface.py": {
-   "import_statements": 31,
+   "import_statements": 32,
    "kind": "rewritten",
    "lines_changed": [
+    20,
     21,
     22,
     23,
@@ -555,20 +585,21 @@
     92,
     1303
    ],
-   "sha256": "f17feb48a9278b7f2e02ca2b551f993184387711afc69abf5c47fc86976a7e80",
+   "sha256": "cee81569b3bcd30359f8d9030e4a3ea282af289b5003e9611f1f6d5e1a38089c",
    "upstream": "flash_attn/cute/interface.py",
    "upstream_sha256": "aa6598d8146949a7a33623ad1ac31e561d6523d441d5aa79e520e9681f940bee"
   },
   "_fa4/mask.py": {
-   "import_statements": 4,
+   "import_statements": 5,
    "kind": "rewritten",
    "lines_changed": [
+    12,
     13,
     14,
     15,
     16
    ],
-   "sha256": "9878c1f32b6275a75b8ba5ce1965a1610dbb7dde65d375012fb26685694f3341",
+   "sha256": "1b12cea88f2986e94743f934907d159deefde9c889732deaa8d612a30b696117",
    "upstream": "flash_attn/cute/mask.py",
    "upstream_sha256": "7ec7481d186ba9408a44d89e8827e4717add6baf259d843e9b1f26949b600fc4"
   },
@@ -589,22 +620,24 @@
    "upstream_sha256": "15fc3a948333814e6c2c1742de942a94b6003d60bd5ea8e75cd201c9aa495fff"
   },
   "_fa4/pack_gqa.py": {
-   "import_statements": 1,
+   "import_statements": 2,
    "kind": "rewritten",
    "lines_changed": [
+    11,
     12
    ],
-   "sha256": "e76851ebb479bf759abb6d0c342cd2696a7b0b120307cfb895a33c19a745a637",
+   "sha256": "1b018feee6f2bc3ce010fe51097bb9d3e825119265b2f422ccb7ee58c74bba55",
    "upstream": "flash_attn/cute/pack_gqa.py",
    "upstream_sha256": "5207ea7c293e0d41cee1c160dae78b0629c87a0e5c9fed99dfa4da8113824a83"
   },
   "_fa4/paged_kv.py": {
-   "import_statements": 1,
+   "import_statements": 2,
    "kind": "rewritten",
    "lines_changed": [
-    9
+    9,
+    10
    ],
-   "sha256": "77a71d3fbacc6cafc70be364fd8e3a4219f7d08ac125da94fadb8ff000c65fa2",
+   "sha256": "79997d060e2889d4dc4c9c3a2d5280871f14d4f5063a83fdf82973ca563c8864",
    "upstream": "flash_attn/cute/paged_kv.py",
    "upstream_sha256": "bb7e1d904b6561d44d2174fc1a47413f533087628c386f178d8924530c8cfe3b"
   },
@@ -627,10 +660,12 @@
    "upstream_sha256": "82b4a4658da693639c5a33dac9ab0339fb74f6297afd19188653c1c11fff116c"
   },
   "_fa4/seqlen_info.py": {
-   "import_statements": 0,
-   "kind": "verbatim",
-   "lines_changed": [],
-   "sha256": "1a37ccada860cc51bfcdccc125066b2e9d8795212b4afcc3e6596dea8264136e",
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    8
+   ],
+   "sha256": "37f0691e2ecdafa6fdd52a1d45373dd319607bd97d25704f2641e59f48fbcbce",
    "upstream": "flash_attn/cute/seqlen_info.py",
    "upstream_sha256": "1a37ccada860cc51bfcdccc125066b2e9d8795212b4afcc3e6596dea8264136e"
   },
@@ -672,14 +707,16 @@
    "upstream_sha256": "45bb821ec6112b1ae062556317f58f95185784c79286004870227eb81029c5a5"
   },
   "_fa4/softmax.py": {
-   "import_statements": 3,
+   "import_statements": 5,
    "kind": "rewritten",
    "lines_changed": [
+    12,
     13,
+    14,
     15,
     16
    ],
-   "sha256": "e30188004e53f52e43be8e6f7674fc2c490d3cd552c3179fc295c7839d124934",
+   "sha256": "2e84073e7e1ec49e2cf1371f74c0b0e4991f1daa58489ce0f3407538db6d5b71",
    "upstream": "flash_attn/cute/softmax.py",
    "upstream_sha256": "aaddf3030dba7b9809c4fefae3caab22d0f22b9ecf5050601d6646aefb611a49"
   },
@@ -702,24 +739,26 @@
    "upstream_sha256": "98ef40f06ddea3b508a216debdadb731af37df1e3dc04a0e352286c6e29826e9"
   },
   "_fa4/tile_scheduler.py": {
-   "import_statements": 2,
+   "import_statements": 3,
    "kind": "rewritten",
    "lines_changed": [
+    27,
     29,
     30
    ],
-   "sha256": "29a438887d6e982a884d80dbf84125b76f03d513ab82c3cda7e113cf9ea84fe0",
+   "sha256": "3ebfd3d144254ba30ef8d13c451e2da54b45e013bd432231afa892c94d43aaca",
    "upstream": "flash_attn/cute/tile_scheduler.py",
    "upstream_sha256": "f3761cfe6c5ce4e9b4ac271415f1694aa9897fc9ddd5eba7df6d3a5b6488a2b3"
   },
   "_fa4/topk_gather_kv.py": {
-   "import_statements": 2,
+   "import_statements": 3,
    "kind": "rewritten",
    "lines_changed": [
     12,
-    13
+    13,
+    14
    ],
-   "sha256": "3033478d8e648bc5d7b5912cfff1f58066567938f84944fa09562b11404f4962",
+   "sha256": "0fcc2522c8311b479385da5442239d84a3c3f3003e23337e972b62517d9b4aaf",
    "upstream": "flash_attn/cute/topk_gather_kv.py",
    "upstream_sha256": "c32e091958c122f5d205b19853ddcb26603be174c2b9c057ce567d831380d5df"
   },
@@ -774,9 +813,10 @@
    "upstream_sha256": "1ad17d9e74e5e2761029c891b61824906830a11b9106f72bd2b9bc9f97717e89"
   },
   "_mla_kernels/_delta_matching_mla_grouped_packed.py": {
-   "import_statements": 11,
+   "import_statements": 12,
    "kind": "patched+rewritten",
    "lines_changed": [
+    19,
     21,
     27,
     28,
@@ -803,14 +843,15 @@
      "result_sha256": "848ffae48a8f393e802b93ebd45d01d35f8081bf5a1b5809f35724a70e5b894e"
     }
    ],
-   "sha256": "685c03d54f3b9eea51b0e21e9ba34ad127b87b7fbb70cc743d0d13ee4f6c7561",
+   "sha256": "372c4d78a7d7b8f88266490f8e168448adc964130aaa5744f1b8d636b61cca28",
    "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
    "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
   },
   "_mla_kernels/_delta_matching_mla_grouped_replay.py": {
-   "import_statements": 11,
+   "import_statements": 12,
    "kind": "patched+rewritten",
    "lines_changed": [
+    19,
     21,
     27,
     28,
@@ -832,14 +873,15 @@
      "result_sha256": "2b7475022b61643a4b833387942857f4053b80a5533b0e36d99ea13e72be361d"
     }
    ],
-   "sha256": "d27e7f70a3afaa2eae7423d6980e2b37031520f8efd39a09b844a3b5f1ba2118",
+   "sha256": "981af9e20a8a379173293083e9a1e6c1984506890b250900d901ffc8fec0a71e",
    "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
    "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
   },
   "_mla_kernels/_delta_matching_mla_replay.py": {
-   "import_statements": 13,
+   "import_statements": 14,
    "kind": "patched+rewritten",
    "lines_changed": [
+    17,
     19,
     20,
     21,
@@ -863,9 +905,137 @@
      "result_sha256": "638131eac835e38e5c1c1d159eef82c32d9dbc8e85ece334dd4f3520b2ce0318"
     }
    ],
-   "sha256": "4e330e263f833212e657ff2c300f956815641c1de60975fc8b935611c5d19251",
+   "sha256": "4981182e2403ab5d907b83603dabb16fc16db086c560459660a956f088275865",
    "upstream": "flash_attn/cute/flash_bwd_mla_sm100.py",
    "upstream_sha256": "7f4e2a278bf0dd8970dcc4f5dbb80e07072577977f5bc934118c4deaab5ffc6a"
+  },
+  "_quack/LICENSE": {
+   "kind": "verbatim",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "upstream": "quack-kernels 0.6.5: quack_kernels-0.6.5.dist-info/licenses/LICENSE",
+   "upstream_sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+  },
+  "_quack/__init__.py": {
+   "kept_lines": [],
+   "kind": "init",
+   "lines": [
+    3,
+    13
+   ],
+   "sha256": "dd1a43e66847964875d21604ac5d86741c4fd3bfc7b072b2374b34df7556563f",
+   "upstream": "quack-kernels 0.6.5: quack/__init__.py",
+   "upstream_lines_sha256": "fba33223bd45266ac54c1a590e5e7f43ff1ab0953ab2c6107d21c49208ec2789",
+   "upstream_sha256": "859eb6db91b5b8768afc71e7832c4d65d923c09e7f6056633446fac0d99ebceb"
+  },
+  "_quack/compile_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "9d708639188592d22ab1fc98370d66ebd9ebf08cba88b6673fcfb1d07b214321",
+   "upstream": "quack-kernels 0.6.5: quack/compile_utils.py",
+   "upstream_sha256": "9d708639188592d22ab1fc98370d66ebd9ebf08cba88b6673fcfb1d07b214321"
+  },
+  "_quack/copy_utils.py": {
+   "import_statements": 3,
+   "kind": "rewritten",
+   "lines_changed": [
+    22,
+    23,
+    233
+   ],
+   "notice": "  Changed for delta-matching: its import statements name delta_matching._quack instead of quack.",
+   "sha256": "8fc2e40d554f89c6f309c545bc57ed7f0d8cc04f6275551f7f63aa6415c99731",
+   "upstream": "quack-kernels 0.6.5: quack/copy_utils.py",
+   "upstream_sha256": "99b43655339c99aa6c0e74fad94ba9904c21a5065deed7f4f36281c0b26d25b0"
+  },
+  "_quack/cute_dsl_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "2bd1b37789b31962ab2d2fb15e1a08a6a2f5568adfca573419a746ed81f3d5c7",
+   "upstream": "quack-kernels 0.6.5: quack/cute_dsl_utils.py",
+   "upstream_sha256": "2bd1b37789b31962ab2d2fb15e1a08a6a2f5568adfca573419a746ed81f3d5c7"
+  },
+  "_quack/dsl/__init__.py": {
+   "kept_lines": [
+    1
+   ],
+   "kind": "init",
+   "lines": [
+    5,
+    7
+   ],
+   "sha256": "809cce0496bad68b5bc3c7053503d223855e81ed8a2685b0e594f5379a1d8e06",
+   "upstream": "quack-kernels 0.6.5: quack/dsl/__init__.py",
+   "upstream_lines_sha256": "e166e8d5f26e85b3213f40cfa9c034f68ff36c107e21b908870c8f894daf8143",
+   "upstream_sha256": "d7703f7c338ff342e19c996938f87a54e359d0d62de7a671890ff0a692fce602"
+  },
+  "_quack/dsl/cute_dsl_ptxas.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "8db6a6e9f530ce6e17e4265cdbd2debe5597040cdb79d5aede3ea12bfda51260",
+   "upstream": "quack-kernels 0.6.5: quack/dsl/cute_dsl_ptxas.py",
+   "upstream_sha256": "8db6a6e9f530ce6e17e4265cdbd2debe5597040cdb79d5aede3ea12bfda51260"
+  },
+  "_quack/dsl/cute_tensor.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "97567c5cdcc1490b87c11291ea05f9f927b50d1dfd368551fc9115d8825bbdea",
+   "upstream": "quack-kernels 0.6.5: quack/dsl/cute_tensor.py",
+   "upstream_sha256": "97567c5cdcc1490b87c11291ea05f9f927b50d1dfd368551fc9115d8825bbdea"
+  },
+  "_quack/dsl/cute_tensor_indexing.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "d509cfae77a49040979201c2e4d598e89c720e64d37f99200a5088630c4c7c6d",
+   "upstream": "quack-kernels 0.6.5: quack/dsl/cute_tensor_indexing.py",
+   "upstream_sha256": "d509cfae77a49040979201c2e4d598e89c720e64d37f99200a5088630c4c7c6d"
+  },
+  "_quack/dsl/mixed_constexpr_if.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "b3933a07ab187691ce28db2941dab8f7093abd1199df7cace3ef2d95acf4a000",
+   "upstream": "quack-kernels 0.6.5: quack/dsl/mixed_constexpr_if.py",
+   "upstream_sha256": "b3933a07ab187691ce28db2941dab8f7093abd1199df7cace3ef2d95acf4a000"
+  },
+  "_quack/layout_utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "b949dd0dc3467dc26c0828886eb61c6395fbcdc22ff270f03991b7367a528af1",
+   "upstream": "quack-kernels 0.6.5: quack/layout_utils.py",
+   "upstream_sha256": "b949dd0dc3467dc26c0828886eb61c6395fbcdc22ff270f03991b7367a528af1"
+  },
+  "_quack/rounding.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "585d60e06882d6bf5654eb328942edb20409bdd6c1afe53996177fca3410bfb3",
+   "upstream": "quack-kernels 0.6.5: quack/rounding.py",
+   "upstream_sha256": "585d60e06882d6bf5654eb328942edb20409bdd6c1afe53996177fca3410bfb3"
+  },
+  "_quack/sm90_utils.py": {
+   "import_statements": 1,
+   "kind": "rewritten",
+   "lines_changed": [
+    13
+   ],
+   "notice": "  Changed for delta-matching: its import statements name delta_matching._quack instead of quack.",
+   "sha256": "658faa5e754bc6444de9622c2d09234a0264762dfd2b172e0e06a6c48d0a61b0",
+   "upstream": "quack-kernels 0.6.5: quack/sm90_utils.py",
+   "upstream_sha256": "7a8537490c17e213e7deeb526c0a8bbfa97c5cc7066cbb69bf604a3c0da0567b"
+  },
+  "_quack/utils.py": {
+   "import_statements": 0,
+   "kind": "verbatim",
+   "lines_changed": [],
+   "sha256": "da91668f4836c03927d10f4222ae251cea5c38fee96f6629eb2b5d476acc5e2a",
+   "upstream": "quack-kernels 0.6.5: quack/utils.py",
+   "upstream_sha256": "da91668f4836c03927d10f4222ae251cea5c38fee96f6629eb2b5d476acc5e2a"
   }
  },
  "not_carried": [
@@ -876,11 +1046,21 @@
   "flash_attn/cute/compute_block_sparsity.py",
   "flash_attn/cute/sm90_config_search.py"
  ],
+ "quack": {
+  "distribution": "quack-kernels",
+  "version": "0.6.5",
+  "wheel": "quack_kernels-0.6.5-py3-none-any.whl",
+  "wheel_sha256": "df1ddd31366c82eb9692fe087c671209189dcbde53c909c81a865d4ee66b158d"
+ },
  "repository": "https://github.com/Dao-AILab/flash-attention",
  "rewrite": [
   [
    "flash_attn.cute",
    "delta_matching._fa4"
+  ],
+  [
+   "quack",
+   "delta_matching._quack"
   ]
  ],
  "subdirectory": "flash_attn/cute"

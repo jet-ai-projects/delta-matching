@@ -23,11 +23,11 @@ import cutlass.cute as cute
 from cutlass import Float32, const_expr
 from cutlass.cutlass_dsl import Arch, BaseDSL
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
 from delta_matching._fa4 import utils
 from delta_matching._fa4.seqlen_info import SeqlenInfo, sequence_row_offset
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     SingleTileScheduler,
     SingleTileVarlenScheduler,

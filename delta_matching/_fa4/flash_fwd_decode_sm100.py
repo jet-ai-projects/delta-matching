@@ -23,7 +23,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.typing import Float32, Int32
 
 from cutlass import const_expr
-from quack import copy_utils
+from delta_matching._quack import copy_utils
 
 from delta_matching._fa4.block_info import BlockInfo
 from delta_matching._fa4.block_sparsity import BlockSparseTensors

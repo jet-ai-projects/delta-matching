@@ -11,7 +11,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, const_expr
 
-from quack import copy_utils
+from delta_matching._quack import copy_utils
 
 # Import data structures from block_sparsity
 from delta_matching._fa4.block_sparsity import BlockSparseTensors

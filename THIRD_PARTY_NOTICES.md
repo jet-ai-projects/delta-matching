@@ -12,9 +12,10 @@ flash-attention's headers, which are carried unmodified in `third_party/flash-at
 in that AUTHORS file.
 
 FlashAttention-4's CuTe DSL package (`flash_attn/cute` at commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3`) is
-carried in `delta_matching/_fa4`: the 54 files that delta_matching's imports reach, copied with the module prefix in
-their import statements changed from `flash_attn.cute` to `delta_matching._fa4` and nothing else, except `testing.py`,
-which keeps only `maybe_fake_tensor_mode` and `is_fake_mode`. Its `LICENSE` (the text below) and `AUTHORS` (Tri Dao, Jay
+carried in `delta_matching/_fa4`: the 54 files that delta_matching's imports reach, copied with the module prefixes in
+their import statements changed from `flash_attn.cute` to `delta_matching._fa4` and from `quack` to
+`delta_matching._quack` (285 lines in 37 files: 247 and 38) and nothing else, except `testing.py`, which keeps only
+`maybe_fake_tensor_mode` and `is_fake_mode`. Its `LICENSE` (the text below) and `AUTHORS` (Tri Dao, Jay
 Shah, Ted Zadouri, Markus Hoehnerbach, Vijay Thakkar, Timmy Liu, Driss Guessous, Reuben Stern) are carried beside them,
 and `delta_matching/_fa4/MANIFEST.json` lists every file with its SHA-256 upstream and in-tree. The files keep their own
 copyright lines (among them “Copyright (c) 2026, Colfax International.” and NVIDIA CORPORATION & AFFILIATES). The sparse
@@ -53,6 +54,19 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## quack
+
+Eleven modules of quack (https://github.com/Dao-AILab/quack, the `quack-kernels` 0.6.5 wheel on PyPI) are carried in
+`delta_matching/_quack`: `compile_utils`, `copy_utils`, `cute_dsl_utils`, `layout_utils`, `sm90_utils`, `rounding`,
+`utils` and `dsl/cute_tensor`, `dsl/cute_tensor_indexing`, `dsl/mixed_constexpr_if`, `dsl/cute_dsl_ptxas`, copied with
+the module prefix in their import statements changed from `quack` to `delta_matching._quack` and nothing else; the two
+files that change (`copy_utils.py`, `sm90_utils.py`) carry a notice saying so on their first line, and the two
+generated `__init__.py` files hold only quack's own package-init imports, rewritten the same way, under a two-line
+header (`dsl/__init__.py` also keeps its copyright line). The files keep their copyright lines (Tri Dao, Wentao Guo,
+Ted Zadouri, Vijay Thakkar, the QuACK team, as stated in the files that carry a notice). quack is licensed under the
+Apache License, Version 2.0, the license of this repository (`LICENSE`); its own copy is `delta_matching/_quack/LICENSE`,
+and `delta_matching/_fa4/MANIFEST.json` lists every file with its SHA-256 upstream and in-tree.
 
 ## CUTLASS
 

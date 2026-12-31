@@ -15,7 +15,7 @@ import torch
 # different ABI or attention kernel.
 _KERNEL_DIR = Path(__file__).absolute().parent / "_mla_kernels"
 _SOURCES = {
-    "replay": ("FlashAttentionSparseMLABackwardSm100", "4e330e263f833212e657ff2c300f956815641c1de60975fc8b935611c5d19251"),
+    "replay": ("FlashAttentionSparseMLABackwardSm100", "4981182e2403ab5d907b83603dabb16fc16db086c560459660a956f088275865"),
     "dq": ("dQdQvGemmKernelH64", "b3775cb449d1980c79cc400f9e89edd1c83f60d581246d19462b136528fb1c2e"),
 }
 _compile_lock = Lock()

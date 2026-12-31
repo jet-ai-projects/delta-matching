@@ -13,7 +13,7 @@ from delta_matching.mla import sparse_mla
 def _require_runtime():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("requires SM100")
-    missing = [m for m in ("cutlass", "quack", "tvm_ffi") if importlib.util.find_spec(m) is None]
+    missing = [m for m in ("cutlass", "tvm_ffi") if importlib.util.find_spec(m) is None]
     if missing:
         pytest.skip("requires the sm100 runtime (the `sm100` extra); not installed: " + ", ".join(missing))
 

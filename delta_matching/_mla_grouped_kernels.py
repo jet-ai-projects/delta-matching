@@ -11,8 +11,8 @@ from ._mla_fa4 import _bytes, _load
 _WIDTH = 2176
 # Stored patched FA4 sources in _mla_kernels/ (see _mla_fa4.py) and their pinned digests.
 _SOURCES = {
-    "replay": ("FlashAttentionSparseMLABackwardSm100", "d27e7f70a3afaa2eae7423d6980e2b37031520f8efd39a09b844a3b5f1ba2118"),
-    "packed": ("FlashAttentionSparseMLABackwardSm100", "685c03d54f3b9eea51b0e21e9ba34ad127b87b7fbb70cc743d0d13ee4f6c7561"),
+    "replay": ("FlashAttentionSparseMLABackwardSm100", "981af9e20a8a379173293083e9a1e6c1984506890b250900d901ffc8fec0a71e"),
+    "packed": ("FlashAttentionSparseMLABackwardSm100", "372c4d78a7d7b8f88266490f8e168448adc964130aaa5744f1b8d636b61cca28"),
     "dq": ("dQdQvGemmKernelH64", "1e219b2fae53652edd2b0c7955ed0285afd7810e041b3a26b9b870867264e345"),
 }
 _compile_lock = Lock()

@@ -17,9 +17,9 @@ from cutlass import pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.base_dsl.arch import Arch
 
-from quack import copy_utils
-from quack import layout_utils
-from quack import sm90_utils
+from delta_matching._quack import copy_utils
+from delta_matching._quack import layout_utils
+from delta_matching._quack import sm90_utils
 
 from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
 from cutlass.utils import TensorMapManager, TensorMapUpdateMode
@@ -37,7 +37,7 @@ from delta_matching._fa4 import pipeline as pipeline_custom
 from delta_matching._fa4.pack_gqa import PackGQA, pack_gqa_layout, make_packgqa_tiled_tma_atom
 from delta_matching._fa4.paged_kv import PagedKVManager
 from delta_matching._fa4.named_barrier import NamedBarrierFwd
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     TileSchedulerArguments,
     SingleTileScheduler,

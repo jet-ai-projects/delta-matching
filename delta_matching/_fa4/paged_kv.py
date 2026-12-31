@@ -7,7 +7,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass import Int32, const_expr
 
 from delta_matching._fa4 import utils
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from cutlass.cute import FastDivmodDivisorV2
 
 import math

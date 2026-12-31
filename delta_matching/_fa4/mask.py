@@ -9,7 +9,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
 from cutlass.cutlass_dsl import min as dsl_min
 
-from quack import layout_utils
+from delta_matching._quack import layout_utils
 import delta_matching._fa4.utils as utils
 from delta_matching._fa4.block_info import BlockInfo
 from delta_matching._fa4.seqlen_info import SeqlenInfoQK

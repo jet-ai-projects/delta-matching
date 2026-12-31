@@ -147,7 +147,7 @@ def test_sparse_mla_cp_matches_unsharded(tmp_path, accumulation):
         torch.cuda.get_device_capability(rank) != (10, 0) for rank in range(_WORLD_SIZE)
     ):
         pytest.skip("requires two SM100 GPUs")
-    missing = [m for m in ("cutlass", "quack", "tvm_ffi") if importlib.util.find_spec(m) is None]
+    missing = [m for m in ("cutlass", "tvm_ffi") if importlib.util.find_spec(m) is None]
     if missing:
         pytest.skip("requires the sm100 runtime (the `sm100` extra); not installed: " + ", ".join(missing))
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), accumulation), nprocs=_WORLD_SIZE, join=True)

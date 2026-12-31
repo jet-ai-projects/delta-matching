@@ -12,7 +12,7 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
 from cutlass import Float32, Int32, Boolean, const_expr
 
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 
 from delta_matching._fa4 import utils
 from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned

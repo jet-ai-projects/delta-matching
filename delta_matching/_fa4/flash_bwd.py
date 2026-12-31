@@ -14,7 +14,7 @@ from cutlass.cute.nvgpu import cpasync, warp
 from cutlass import Int32
 import cutlass.utils as utils_basic
 
-from quack import layout_utils
+from delta_matching._quack import layout_utils
 from delta_matching._fa4 import ampere_helpers as sm80_utils
 from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
 from delta_matching._fa4 import utils
@@ -22,7 +22,7 @@ from delta_matching._fa4.mask import AttentionMask
 from delta_matching._fa4.softmax import call_score_mod, call_score_mod_bwd
 from delta_matching._fa4.seqlen_info import SeqlenInfoQK
 from delta_matching._fa4.block_info import BlockInfo
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import SingleTileScheduler, SingleTileVarlenScheduler, TileSchedulerArguments
 from delta_matching._fa4.block_sparsity import BlockSparseTensors
 from delta_matching._fa4.utils import AuxData

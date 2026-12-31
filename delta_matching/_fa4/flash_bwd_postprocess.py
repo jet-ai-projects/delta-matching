@@ -15,9 +15,9 @@ from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass import Float32, const_expr
 from cutlass.utils import LayoutEnum
 
-from quack import copy_utils
-from quack import layout_utils
-from quack import sm90_utils
+from delta_matching._quack import copy_utils
+from delta_matching._quack import layout_utils
+from delta_matching._quack import sm90_utils
 
 from delta_matching._fa4 import utils
 from delta_matching._fa4.bwd_accum_tile import AccumTileOrder, accum_tile_layout
@@ -26,7 +26,7 @@ from delta_matching._fa4 import ampere_helpers as sm80_utils
 from delta_matching._fa4.pack_gqa import pack_gqa_layout
 from delta_matching._fa4.seqlen_info import SeqlenInfoQK, sequence_row_offset
 import cutlass.cute.nvgpu.tcgen05 as tcgen05
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     SingleTileScheduler,
     SingleTileVarlenScheduler,

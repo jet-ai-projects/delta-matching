@@ -31,7 +31,7 @@ from cutlass.utils import ClcDynamicPersistentTileScheduler
 from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
 from delta_matching._fa4.paged_kv import PagedKVManager, resolve_paged_token
 from delta_matching._fa4.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
@@ -60,7 +60,7 @@ from delta_matching._fa4 import mma_sm100_desc as sm100_desc
 from delta_matching._fa4 import blackwell_helpers as sm100_utils
 from delta_matching._fa4.named_barrier import NamedBarrierFwdSm100
 from cutlass.cute import FastDivmodDivisorV2
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     SchedulerState,
     SchedulingMode,

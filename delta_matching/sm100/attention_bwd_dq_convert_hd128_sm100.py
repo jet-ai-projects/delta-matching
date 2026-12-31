@@ -185,7 +185,7 @@ def compile_converter(key):
      accum_order, dm_causal, dm_ctn) = key
     mQ, mK, mV, mO, mdO, mdQ, mdK, mdV, mLSE, mLSElog2, mPdPsum, mdQaccum, mdKaccum, mdVaccum, mScaleP = \
         make_fake_bwd_tensors(dtype, has_gqa=True, varlen_q=False, varlen_k=False)
-    from quack.compile_utils import make_fake_tensor as make_fake_tensor
+    from delta_matching._quack.compile_utils import make_fake_tensor as make_fake_tensor
     mSem = make_fake_tensor(Int32, (cute.sym_int(), cute.sym_int(), cute.sym_int(), 2), divisibility=1)
     mQ_ = make_fake_tensor(Int32, (cute.sym_int(),), divisibility=1)
     conv = DqConvertHd128(dtype, hdim, arch, block_size, num_threads, atom_layout, swap_ab, use_2cta_instrs=use_2cta_instrs,
@@ -224,6 +224,6 @@ def convert_dq_tail(sem, accum, output, scale, cu_seqlens, seqused, arch, dtype,
 # The patched postprocess text is pinned (FA4's flash_bwd_postprocess.py at the carried commit with the patch above):
 # a change of either must fail when this module is first imported (at first use), before anything is compiled from it.
 import hashlib  # noqa: E402
-PATCHED_SHA256 = "b7cb4d1d8fda155ac581ce9ed6826d0a95fa33a1f468cc2f2e84a167d65598ca"
+PATCHED_SHA256 = "2b4ec7fd298892b30a7444ace953e20b8c9cc9fb4eb3566defb4574a0d5e5841"
 if hashlib.sha256(PATCHED_SOURCE.encode()).hexdigest() != PATCHED_SHA256:
     raise RuntimeError("tailconv: the patched FA4 postprocess is not the pinned text (FA4 source changed?)")

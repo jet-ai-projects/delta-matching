@@ -18,7 +18,7 @@ from cutlass.pipeline import PipelineAsync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-from quack import layout_utils
+from delta_matching._quack import layout_utils
 from delta_matching._fa4 import utils
 from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
 from delta_matching._fa4 import copy_utils
@@ -30,7 +30,7 @@ from delta_matching._fa4.mask import AttentionMask
 from delta_matching._fa4.pack_gqa import pack_gqa_layout
 from delta_matching._fa4.seqlen_info import SeqlenInfoQK, sequence_row_offset
 from delta_matching._fa4.block_info import BlockInfo
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     TileSchedulerArguments,
     SingleTileScheduler,

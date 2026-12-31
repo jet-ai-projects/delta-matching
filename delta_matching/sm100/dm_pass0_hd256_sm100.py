@@ -14,7 +14,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
 from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
 from delta_matching._fa4 import utils
@@ -28,7 +28,7 @@ from delta_matching._fa4.block_sparsity import BlockSparseTensors
 from delta_matching._fa4 import mma_sm100_desc as sm100_desc
 from delta_matching._fa4 import blackwell_helpers as sm100_utils
 from delta_matching._fa4.named_barrier import NamedBarrierFwdSm100
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.tile_scheduler import (
     SchedulingMode,
     TileSchedulerArguments,

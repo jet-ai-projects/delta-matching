@@ -15,6 +15,7 @@ __all__ = ["PACKAGE_DIR", "STATIC_ENV", "compile_env", "fingerprint"]
 
 # every source file of this package is hashed into the fingerprint, so a moved helper can never be served from a stale entry
 PACKAGE_DIR = Path(__file__).resolve().parent
+QUACK_DIR = PACKAGE_DIR.parent / "_quack"
 
 
 STATIC_ENV = []
@@ -51,5 +52,8 @@ def fingerprint(opts=""):
     h.update(compile_env().encode())   # compile-time inputs outside FA4's key and the opts
     for f in sorted(PACKAGE_DIR.rglob("*.py")):
         h.update(f.relative_to(PACKAGE_DIR).as_posix().encode())
+        h.update(f.read_bytes())
+    for f in sorted(QUACK_DIR.rglob("*.py")):   # the carried quack (outside FA4's own fingerprint)
+        h.update(f.relative_to(QUACK_DIR).as_posix().encode())
         h.update(f.read_bytes())
     return h.hexdigest()[:24]

@@ -11,7 +11,7 @@ from cutlass.cute import FastDivmodDivisorV2
 
 from delta_matching._fa4 import utils
 from delta_matching._fa4.utils import warp_reduce
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 
 import math
 

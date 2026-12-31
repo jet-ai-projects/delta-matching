@@ -14,7 +14,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.utils import ClcDynamicPersistentTileScheduler
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
 from delta_matching._fa4 import mma_sm100_desc as desc
 from delta_matching._fa4.blackwell_helpers import i64_to_i32x2

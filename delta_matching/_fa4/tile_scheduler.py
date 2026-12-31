@@ -24,7 +24,7 @@ from cutlass.cutlass_dsl import (
 )
 from cutlass.utils.hardware_info import HardwareInfo
 
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 
 import delta_matching._fa4.utils as utils
 from delta_matching._fa4.fast_math import clz

@@ -9,9 +9,9 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Boolean
 
-from quack import layout_utils
+from delta_matching._quack import layout_utils
 import delta_matching._fa4.utils as utils
-from quack.cute_dsl_utils import ParamsBase
+from delta_matching._quack.cute_dsl_utils import ParamsBase
 from delta_matching._fa4.seqlen_info import SeqlenInfoQK
 from delta_matching._fa4.utils import AuxData
 

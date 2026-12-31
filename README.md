@@ -93,13 +93,14 @@ and 256 on Hopper SM90 and Blackwell SM100.
 
 For a Blackwell-only installation, build the Python package without the Hopper
 extension; the `sm100` extra installs the CuTe DSL runtime (nvidia-cutlass-dsl,
-quack-kernels, apache-tvm-ffi, torch-c-dlpack-ext). FlashAttention-4's CuTe
-package is carried in-tree as `delta_matching._fa4`, so flash-attention is not
+apache-tvm-ffi, torch-c-dlpack-ext). FlashAttention-4's CuTe package and the
+parts of quack it uses are carried in-tree as `delta_matching._fa4` and
+`delta_matching._quack`, so neither flash-attention nor quack-kernels is
 installed. See the [SM100 build guide](delta_matching/sm100/README.md). The
 context-parallel path was tested with PyTorch 2.15.0+cu132 on both architectures.
-The carried modules are isolated from an installed flash-attn-4, but installing
-one normally (with its dependencies) can still move the shared nvidia-cutlass-dsl
-and quack-kernels: flash-attn-4 leaves both unbounded, and pip does not enforce
+The carried modules are isolated from an installed flash-attn-4 or quack, but
+installing flash-attn-4 normally (with its dependencies) can still move the shared
+nvidia-cutlass-dsl: flash-attn-4 leaves it unbounded, and pip does not enforce
 pins that live only inside this package's `sm100` extra.
 
 ```bash
@@ -264,12 +265,13 @@ csrc/               the CUDA / C++ sources (torch library `delta_matching`: fwd_
 delta_matching/     the package: attn (the API route), core (loader, block contract, matched delta, input contract, plain
                     route), split (long-context head groups), producers / quant / doq / twins (Triton quantizers), jit, _buildcfg;
                     sm100/ (the Blackwell CuTe DSL kernels); _fa4/ (FlashAttention-4's CuTe package, carried: see
-                    _fa4/UPSTREAM.md); _mla_kernels/ (FlashAttention-4's sparse MLA kernels with tools/mla_patches applied)
+                    _fa4/UPSTREAM.md); _mla_kernels/ (FlashAttention-4's sparse MLA kernels with tools/mla_patches applied);
+                    _quack/ (the parts of quack-kernels 0.6.5 that _fa4 and sm100 use, carried: see _quack/UPSTREAM.md)
 tests/              pytest; benchmarks/bench.py
 third_party/        the pinned flash-attention `hopper/` headers and CUTLASS `include/` that the Hopper build compiles
                     against (unmodified copies, listed with their digests in MANIFEST.sha256)
 tools/              vendor_hopper_headers.py: re-derives or checks third_party/ from an upstream checkout; vendor_fa4.py:
-                    re-derives or checks delta_matching/_fa4 and _mla_kernels (from the patches in mla_patches/)
+                    re-derives or checks delta_matching/_fa4, _mla_kernels (from the patches in mla_patches/) and _quack
 ```
 
 ## Numerics identity
@@ -284,7 +286,8 @@ flash-attention commit, and the path and variant flag (`bf16_dp`) of the library
 Apache License 2.0 (see `LICENSE` and `NOTICE`). Parts of `csrc/` are adapted from FlashAttention-3 and keep its
 copyright notice: those portions stay under flash-attention's BSD 3-Clause license, and the kernels build against
 flash-attention and CUTLASS, both BSD 3-Clause (license texts in `THIRD_PARTY_NOTICES.md`). `delta_matching/_fa4` carries
-FlashAttention-4's CuTe package under its BSD 3-Clause license, with its `LICENSE` and `AUTHORS`.
+FlashAttention-4's CuTe package under its BSD 3-Clause license, with its `LICENSE` and `AUTHORS`, and `delta_matching/_quack`
+carries parts of quack under its Apache License 2.0, with its `LICENSE`.
 
 
 ## Citation
