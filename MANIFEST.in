@@ -1,5 +1,7 @@
 include LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md
 graft csrc
+graft third_party
+include tools/vendor_hopper_headers.py
 graft delta_matching
 prune delta_matching/_jit
 global-exclude *.so *.pyc _build_info.py

@@ -7,8 +7,9 @@ This repository is licensed under the Apache License 2.0 (`LICENSE`). Several fi
 `0251105a2fb19d2957484b7f023cd8c115286ced`) and keep its copyright notice ("Copyright (c) 2024, Jay Shah, Ganesh
 Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao."): the adapted portions stay under flash-attention's BSD
 3-Clause terms below, and our changes to those files are under the Apache License 2.0. The kernels also compile against
-flash-attention's headers (the `third_party/flash-attention` submodule). The contributors are listed in its AUTHORS
-file. The sparse MLA patches under `delta_matching/` adapt FlashAttention-4
+flash-attention's headers, which are carried unmodified in `third_party/flash-attention/hopper`; flash-attention's
+`LICENSE` and `AUTHORS` files are beside that directory, in `third_party/flash-attention`. The contributors are listed
+in that AUTHORS file. The sparse MLA patches under `delta_matching/` adapt FlashAttention-4
 CuTe kernels from commit `b2edfab9f8fa81205884cdc9c0b8859cd32934d3` and use
 the same BSD 3-Clause terms. Those sources carry the notice
 “Copyright (c) 2026, Colfax International.” The FlashAttention-4
@@ -49,7 +50,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## CUTLASS
 
 The kernels are written with CUTLASS / CuTe (https://github.com/NVIDIA/cutlass, commit
-`7127592069c2fe01b041e174ba4345ef9b279671`, the flash-attention submodule `csrc/cutlass`). License:
+`7127592069c2fe01b041e174ba4345ef9b279671`); its `include/` directory is carried unmodified in
+`third_party/flash-attention/csrc/cutlass/include`, with its `LICENSE.txt`. License:
 
 ```
 Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

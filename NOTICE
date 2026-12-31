@@ -7,7 +7,8 @@ It includes software adapted from FlashAttention-3 (https://github.com/Dao-AILab
 Copyright (c) 2024, Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, Tri Dao,
 licensed under the BSD 3-Clause License, and it is built with CUTLASS (https://github.com/NVIDIA/cutlass),
 Copyright (c) 2017 - 2025 NVIDIA CORPORATION & AFFILIATES, licensed under the BSD 3-Clause License.
-See THIRD_PARTY_NOTICES.md for their license texts.
+See THIRD_PARTY_NOTICES.md for their license texts. The headers of both that the Hopper build compiles against are
+carried unmodified in third_party/flash-attention, each with its license file (see third_party/README.md).
 
 The context-parallel ring includes code adapted from PithTrain,
 Copyright 2026 PithTrain Contributors, licensed under the Apache License, Version 2.0.

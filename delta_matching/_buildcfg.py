@@ -19,15 +19,16 @@ CSRC = os.path.join(ROOT, "csrc")
 
 
 def fa_src():
-    """The flash-attention checkout the kernels compile against (hopper/ headers + csrc/cutlass): DM_FA_SRC or the
-    third_party submodule.  Pinned: flash-attention 0251105a2fb19d2957484b7f023cd8c115286ced, cutlass
+    """The flash-attention tree the kernels compile against (hopper/ headers + csrc/cutlass/include): DM_FA_SRC, or
+    the copy carried in third_party/flash-attention (tools/vendor_hopper_headers.py; digests in
+    third_party/MANIFEST.sha256).  Pinned: flash-attention 0251105a2fb19d2957484b7f023cd8c115286ced, cutlass
     7127592069c2fe01b041e174ba4345ef9b279671."""
     d = os.environ.get("DM_FA_SRC", os.path.join(ROOT, "third_party", "flash-attention"))
     for sub in ("hopper", os.path.join("csrc", "cutlass", "include")):
         if not os.path.isdir(os.path.join(d, sub)):
-            raise RuntimeError(f"flash-attention checkout missing {sub} under {d}: run `git submodule update --init "
-                               "third_party/flash-attention && git -C third_party/flash-attention submodule update --init "
-                               "csrc/cutlass` or set DM_FA_SRC")
+            raise RuntimeError(f"flash-attention headers missing: no {sub} under {d}. The repository carries them in "
+                               "third_party/flash-attention (restore it, or re-derive it with "
+                               "`python tools/vendor_hopper_headers.py --fa-src <flash-attention checkout>`), or set DM_FA_SRC")
     return d
 
 

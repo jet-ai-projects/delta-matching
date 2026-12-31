@@ -62,20 +62,20 @@ models with qk-norm stay in the first regime.
 ```bash
 git clone https://github.com/jet-ai-projects/delta-matching
 cd delta-matching
-git submodule update --init third_party/flash-attention                  # flash-attention, pinned
-git -C third_party/flash-attention submodule update --init csrc/cutlass   # its CUTLASS (a recursive init also pulls ~1.3 GB of ROCm submodules)
 pip install "setuptools>=77" wheel ninja           # the build tools (the install below does not isolate the build)
 MAX_JOBS=8 pip install --no-build-isolation .     # builds against the installed torch, which must be a CUDA 13 (cu130) build
 ```
 
 The kernels compile against the `hopper/` headers of flash-attention at commit `0251105a2fb19d2957484b7f023cd8c115286ced`
-and its CUTLASS submodule (`7127592069c2fe01b041e174ba4345ef9b279671`); `DM_FA_SRC` points at an existing checkout
-instead. `nvcc` 13 must be found (set `CUDA_HOME` to the CUDA 13 toolkit, e.g. `/usr/local/cuda-13.0`, if it is not);
+and against CUTLASS at commit `7127592069c2fe01b041e174ba4345ef9b279671`. Both sets of headers are carried unmodified in
+`third_party/flash-attention` (see `third_party/README.md`; `python tools/vendor_hopper_headers.py --check` verifies them
+against `third_party/MANIFEST.sha256`), so no submodule or separate checkout is needed; `DM_FA_SRC` points the build at
+another flash-attention checkout instead. `nvcc` 13 must be found (set `CUDA_HOME` to the CUDA 13 toolkit, e.g. `/usr/local/cuda-13.0`, if it is not);
 the build takes about 1.5 minutes with `MAX_JOBS=8` on a large node. Tested with PyTorch 2.12.0+cu130 and Triton 3.7.0.
 `python -m delta_matching.jit`, run inside the checkout, is the alternative to pip: it builds into `delta_matching/_jit`
 and links `delta_matching/_C.so` (the loader refuses a package directory that holds both a pip-built and a JIT-built
 library); the package is then imported from the checkout, so run Python from there or put it on `PYTHONPATH`. A source
-distribution does not carry `third_party/`: build it with `DM_FA_SRC`.
+distribution carries `third_party/` as well.
 
 Build variants (each is a different binary; build them from a copy of the checkout, since a build stamps the package):
 `DM_DBG=1` adds instrumented ops (row-sum residual and checksum workspaces; the shipped numerics are unchanged);
@@ -257,7 +257,9 @@ csrc/               the CUDA / C++ sources (torch library `delta_matching`: fwd_
 delta_matching/     the package: attn (the API route), core (loader, block contract, matched delta, input contract, plain
                     route), split (long-context head groups), producers / quant / doq / twins (Triton quantizers), jit, _buildcfg
 tests/              pytest; benchmarks/bench.py
-third_party/        flash-attention (submodule) with csrc/cutlass
+third_party/        the pinned flash-attention `hopper/` headers and CUTLASS `include/` that the Hopper build compiles
+                    against (unmodified copies, listed with their digests in MANIFEST.sha256)
+tools/              vendor_hopper_headers.py: re-derives or checks third_party/ from an upstream checkout
 ```
 
 ## Numerics identity
