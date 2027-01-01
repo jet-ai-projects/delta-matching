@@ -1,7 +1,7 @@
 """Run with `python -m pytest tests/test_mla_cp.py` on two visible SM100 GPUs."""
 
 from datetime import timedelta
-from importlib.metadata import PackageNotFoundError, version
+import importlib.util
 from inspect import signature
 
 import pytest
@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from delta_matching.mla import _FA4_VERSION, sparse_mla
+from delta_matching.mla import sparse_mla
 
 
 _WORLD_SIZE = 2
@@ -147,10 +147,7 @@ def test_sparse_mla_cp_matches_unsharded(tmp_path, accumulation):
         torch.cuda.get_device_capability(rank) != (10, 0) for rank in range(_WORLD_SIZE)
     ):
         pytest.skip("requires two SM100 GPUs")
-    try:
-        installed = version("flash-attn-4")
-    except PackageNotFoundError:
-        installed = None
-    if installed != _FA4_VERSION:
-        pytest.skip(f"requires flash-attn-4=={_FA4_VERSION}")
+    missing = [m for m in ("cutlass", "tvm_ffi") if importlib.util.find_spec(m) is None]
+    if missing:
+        pytest.skip("requires the sm100 runtime (the `sm100` extra); not installed: " + ", ".join(missing))
     mp.spawn(_worker, args=((tmp_path / "nccl").as_uri(), accumulation), nprocs=_WORLD_SIZE, join=True)

@@ -4,7 +4,7 @@
       built extension.  Elsewhere they are skipped with the reason; on a Hopper GPU without a usable extension the session
       stops with one message saying how to build it (instead of one error per test).
   sm100 kernel tests (test_sm100*.py): the Blackwell CuTe DSL kernels (delta_matching/sm100); they skip themselves off
-      Blackwell or without nvidia-cutlass-dsl / flash_attn.cute.
+      Blackwell or without nvidia-cutlass-dsl (FlashAttention-4's CuTe package is carried in-tree as delta_matching._fa4).
 """
 import pytest
 import torch

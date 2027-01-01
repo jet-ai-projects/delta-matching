@@ -8,19 +8,30 @@ version = "0.1.0"
 description = "FP8 attention for training with Delta-Matching on NVIDIA Hopper and Blackwell"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+license = "Apache-2.0 AND BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "delta_matching/_fa4/LICENSE",
+                 "delta_matching/_fa4/AUTHORS", "delta_matching/_quack/LICENSE"]
 authors = [{ name = "Haozhan Tang" }]
 dependencies = ["torch>=2.12", "triton>=3.2", "numpy"]
 
 [project.optional-dependencies]
 test = ["pytest"]
+# the Blackwell (SM100) runtime: the CuTe DSL kernels and the FlashAttention-4 and quack code carried in
+# delta_matching._fa4 and delta_matching._quack
+sm100 = [
+    "nvidia-cutlass-dsl[cu13]==4.8.1",
+    "apache-tvm-ffi>=0.1.11,<0.2",
+    "torch-c-dlpack-ext",
+    "typing_extensions",
+]
 
 [tool.setuptools]
-packages = ["delta_matching", "delta_matching.sm100"]
+packages = ["delta_matching", "delta_matching.sm100", "delta_matching._fa4", "delta_matching._mla_kernels",
+            "delta_matching._quack", "delta_matching._quack.dsl"]
 
 [tool.setuptools.package-data]
-delta_matching = ["_mla_*_sm100.patch"]
+"delta_matching._fa4" = ["LICENSE", "AUTHORS", "UPSTREAM.md", "MANIFEST.json"]
+"delta_matching._quack" = ["LICENSE", "UPSTREAM.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

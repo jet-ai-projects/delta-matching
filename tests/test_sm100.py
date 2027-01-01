@@ -1,7 +1,8 @@
 """sm100 (Blackwell, sm_100a) head_dim 128 kernels (delta_matching/sm100): dm_attn_func against the pure-torch emulation of
 their numerics (reference preset sm100-mx) and exact attention, the Delta-Matching identity measured inside the backward,
-determinism and strided inputs.  Needs a Blackwell GPU, nvidia-cutlass-dsl and FlashAttention-4's CuTe DSL package
-(flash_attn.cute); skipped otherwise.  The first run JIT-compiles the kernels into the CuTe DSL cache (minutes)."""
+determinism and strided inputs.  Needs a Blackwell GPU and nvidia-cutlass-dsl (the `sm100` extra; FlashAttention-4's
+CuTe DSL package and the parts of quack it uses are carried in-tree as delta_matching._fa4 and delta_matching._quack);
+skipped otherwise.  The first run JIT-compiles the kernels into the CuTe DSL cache (minutes)."""
 import importlib.util
 import os
 
@@ -14,7 +15,7 @@ def _reason():
         return "needs a CUDA GPU"
     if torch.cuda.get_device_capability(0)[0] != 10:
         return f"sm100 kernel test: needs a Blackwell GPU (sm_100); found {torch.cuda.get_device_name(0)}"
-    for m in ("cutlass", "flash_attn.cute"):
+    for m in ("cutlass",):
         try:
             importlib.import_module(m)
         except Exception as e:  # noqa: BLE001

@@ -35,8 +35,8 @@ def gemm_ptx_bs(
     k_range (hd256 dQ split): issue only these k-steps (ascending); zero_init applies to k-step 0
     only.  None = all.
     """
-    from flash_attn.cute import mma_sm100_desc as sm100_desc
-    from flash_attn.cute.blackwell_helpers import i64_to_i32x2
+    from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+    from delta_matching._fa4.blackwell_helpers import i64_to_i32x2
     is_ts = sA is None
     idesc_plain: int = sm100_desc.mma_op_to_idesc(op)
     nk = cute.size(tCrA.shape[2])

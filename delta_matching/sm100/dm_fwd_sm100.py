@@ -32,41 +32,41 @@ from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
-from flash_attn.cute.paged_kv import PagedKVManager, resolve_paged_token
-from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
-from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
-from flash_attn.cute import utils
+from delta_matching._fa4.paged_kv import PagedKVManager, resolve_paged_token
+from delta_matching._fa4.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
+from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
+from delta_matching._fa4 import utils
 from delta_matching.sm100.cute_ptx_sm100 import bitcast_f32_i32, bitcast_i32_f32, ceil_f32, clock64, floor_f32, ld_shared_b32, mbar_init, nanosleep_1us, st_shared_b32, st_shared_v4_b32, tc_commit, tmem_st_x4
 from delta_matching.sm100.fp8_e8m0_scale_sm100 import byte_pow2_f32, byte_shl23_f32, exp2i_f32, pack_bytes4, pow2_exponent_byte, ue8m0_byte
 from delta_matching.sm100.mma_sm100 import gemm_ptx_bs
 from delta_matching.sm100.tcgen05_fence_sm100 import FENCE_MODE, begin_kernel_fences, end_kernel_fences, fence_warp_relay, mark_fenced, mbar_arrive, mbar_wait_parity, mbar_wait_parity_nh, tcgen05_fence_after, tcgen05_fence_before
-import flash_attn.cute.pipeline as pipeline_custom
+import delta_matching._fa4.pipeline as pipeline_custom
 import cutlass.pipeline as cutlass_pipeline
-from flash_attn.cute.mask import AttentionMask, mask_r2p_lambda, r2p_bitmask_below
-from flash_attn.cute.softmax import (
+from delta_matching._fa4.mask import AttentionMask, mask_r2p_lambda, r2p_bitmask_below
+from delta_matching._fa4.softmax import (
     SoftmaxSm100,
     apply_score_mod_inner,
     apply_learnable_sink,
     load_learnable_sink,
 )
-from flash_attn.cute.seqlen_info import SeqlenInfoQK
-from flash_attn.cute.block_info import BlockInfo
-from flash_attn.cute.block_sparsity import BlockSparseTensors
-from flash_attn.cute.block_sparse_utils import (
+from delta_matching._fa4.seqlen_info import SeqlenInfoQK
+from delta_matching._fa4.block_info import BlockInfo
+from delta_matching._fa4.block_sparsity import BlockSparseTensors
+from delta_matching._fa4.block_sparse_utils import (
     get_total_block_count,
     produce_block_sparse_loads_sm100,
     softmax_block_sparse_sm100,
     handle_block_sparse_empty_tile_correction_sm100,
 )
-from flash_attn.cute.pack_gqa import PackGQA, pack_gqa_layout
-from flash_attn.cute import mma_sm100_desc as sm100_desc
-from flash_attn.cute import blackwell_helpers as sm100_utils
-from flash_attn.cute.named_barrier import NamedBarrierFwdSm100
+from delta_matching._fa4.pack_gqa import PackGQA, pack_gqa_layout
+from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+from delta_matching._fa4 import blackwell_helpers as sm100_utils
+from delta_matching._fa4.named_barrier import NamedBarrierFwdSm100
 from cutlass.cute import FastDivmodDivisorV2
-from quack.cute_dsl_utils import ParamsBase
-from flash_attn.cute.tile_scheduler import (
+from delta_matching._quack.cute_dsl_utils import ParamsBase
+from delta_matching._fa4.tile_scheduler import (
     SchedulerState,
     SchedulingMode,
     TileSchedulerArguments,
@@ -77,10 +77,10 @@ from flash_attn.cute.tile_scheduler import (
     SingleTileVarlenScheduler,
     DynamicPersistentVarlenScheduler,
 )
-from flash_attn.cute.fa_logging import fa_log, fa_printf
-from flash_attn.cute.utils import smid
-from flash_attn.cute.utils import AuxData
-from flash_attn.cute.config import (
+from delta_matching._fa4.fa_logging import fa_log, fa_printf
+from delta_matching._fa4.utils import smid
+from delta_matching._fa4.utils import AuxData
+from delta_matching._fa4.config import (
     SM100_LAUNCH_REGISTERS,
     SM100_MAX_KV_STAGE,
     SM100_THREADS_PER_CTA,
@@ -110,8 +110,8 @@ def gemm_ptx_bs_ts(
     """TS block-scaled MMA: A (e4m3) from TMEM, B (e4m3) from smem, SFA/SFB (UE8M0) in TMEM.
     One 32-bit SF word per row holds the 4 k-step scales; k-step k selects byte k via sf_id (idesc).
     Mirrors flash_attn.cute.blackwell_helpers.gemm_ptx_partial (TS branch)."""
-    from flash_attn.cute import mma_sm100_desc as sm100_desc
-    from flash_attn.cute.blackwell_helpers import i64_to_i32x2
+    from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+    from delta_matching._fa4.blackwell_helpers import i64_to_i32x2
     idesc_plain: int = sm100_desc.mma_op_to_idesc(op)
     nk = cute.size(tCrA.shape[2])
     assert nk <= 4, "one SF word covers 4 k-steps"
@@ -277,7 +277,7 @@ def work_q_block(work_m, stage, cta_rank, *, q_stage: int, cta_group_size: int):
     return (work_m * q_stage + stage) * cta_group_size + cta_rank
 
 
-from flash_attn.cute.flash_fwd_sm100 import DescaleTensors  # same class as interface.py builds
+from delta_matching._fa4.flash_fwd_sm100 import DescaleTensors  # same class as interface.py builds
 
 
 class DMForwardSm100:

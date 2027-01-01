@@ -29,7 +29,7 @@ _CACHE = []
 def _cache():
     """Persistent compile cache under the package fingerprint (FA4 + delta_matching/sm100/*.py sources + compile_env)."""
     if not _CACHE:
-        from flash_attn.cute import cache_utils
+        from delta_matching._fa4 import cache_utils
         from .compile_cache_sm100 import fingerprint
         if cache_utils.CUTE_DSL_CACHE_ENABLED:
             _CACHE.append(cache_utils.JITPersistentCache(cache_utils.get_cache_path() / "dm_sm100" / fingerprint("quant") / "quant"))

@@ -1,13 +1,14 @@
 """Host entry of the sm100-mx backward main pass: FA4's _flash_attn_bwd host code, source-patched (no edits to the
-shared FA4 checkout) to run DMBackwardSm100 on fp8 codes, with our delta / LSE instead of FA4's preprocess, scales
+carried FA4 copy) to run DMBackwardSm100 on fp8 codes, with our delta / LSE instead of FA4's preprocess, scales
 passed as aux tensors [qs, ks, vs, dos], bf16 outputs, and no softmax-scale factor on dK (Q codes carry sm)."""
+import hashlib
 import inspect
 import math
 import threading
 
 import torch
-import flash_attn.cute.interface as fi
-from flash_attn.cute import cache_utils
+import delta_matching._fa4.interface as fi
+from delta_matching._fa4 import cache_utils
 
 from .dm_bwd_sm100 import DMBackwardSm100
 from .bwd_options import d128_options, use_d128_options
@@ -304,7 +305,13 @@ def _patched_source():
     a = "dtype = torch2cute_dtype_map[q.dtype]"
     if a in src:
         src = src.replace(a, "dtype = torch2cute_dtype_map[torch.bfloat16]")
+    # the patched host text is pinned: any change of FA4's _flash_attn_bwd (or of the patch) must fail here
+    if hashlib.sha256(src.encode()).hexdigest() != _PATCHED_SHA256:
+        raise RuntimeError("bwd host patch: the patched _flash_attn_bwd is not the pinned text (FA4 source changed?)")
     return src
+
+
+_PATCHED_SHA256 = "1c2bf8312ba7874300f9e257bab50abe93161d3200d083c451d0d3bdb17ffda5"
 
 
 def _dm_cfg(config):
@@ -319,7 +326,7 @@ def _dm_cfg(config):
     for o in opts:
         if o.startswith("regs="):           # regs=reduce:compute:load_mma (setmaxnreg split, 2-CTA)
             r, c, l = (int(x) for x in o[5:].split(":"))
-            from flash_attn.cute.config import Sm100BwdRegisters
+            from delta_matching._fa4.config import Sm100BwdRegisters
             over["registers"] = Sm100BwdRegisters(reduce=r, compute=c, load=l, mma=l, empty=24)
     return dataclasses.replace(config, **over)
 

@@ -1,26 +1,43 @@
 """Shared single-GPU and context-parallel SM100 MLA operations."""
 
 from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, version
+from hashlib import sha256
+import json
+from pathlib import Path
 
 import torch
 from torch.autograd.function import once_differentiable
 
 from ._mla_replay import replay
-from .mla import _FA4_VERSION
+from .mla import _FA4_COMMIT
 from .mla_quant import _e4m3_scale, quantize_e4m3
+
+
+def _check_fa4():
+    """The forward runs FA4's own MLA kernel: require the in-tree copy of the pinned commit, every Python file as its
+    manifest records it (tools/vendor_fa4.py --check checks the other entries too)."""
+    package = Path(__file__).absolute().parent
+    try:
+        manifest = json.loads((package / "_fa4" / "MANIFEST.json").read_text(encoding="utf-8"))
+        commit = manifest.get("commit")
+        changed = [name for name, entry in sorted(manifest["files"].items()) if name.endswith(".py") and (
+            not (package / name).is_file() or sha256((package / name).read_bytes()).hexdigest() != entry["sha256"])]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise RuntimeError(f"SM100 sparse MLA requires the in-tree FlashAttention-4 copy of {_FA4_COMMIT} as its "
+                           f"manifest records it; delta_matching/_fa4/MANIFEST.json is missing or unreadable "
+                           f"({type(e).__name__}: {e})") from e
+    if commit != _FA4_COMMIT:
+        raise RuntimeError(f"SM100 sparse MLA requires FlashAttention-4 {_FA4_COMMIT}, the in-tree copy is of {commit}")
+    if changed:
+        raise RuntimeError(f"SM100 sparse MLA requires the in-tree FlashAttention-4 copy of {_FA4_COMMIT} as its "
+                           f"manifest records it; missing or modified: {', '.join(changed)}")
 
 
 @lru_cache(maxsize=1)
 def _forward_entrypoint():
-    try:
-        actual = version("flash-attn-4")
-    except PackageNotFoundError:
-        actual = None
-    if actual != _FA4_VERSION:
-        raise RuntimeError(f"SM100 sparse MLA requires flash-attn-4=={_FA4_VERSION}, found {actual}")
-    from flash_attn.cute.config import MlaFwdConfig
-    from flash_attn.cute.interface import _flash_attn_fwd
+    _check_fa4()
+    from delta_matching._fa4.config import MlaFwdConfig
+    from delta_matching._fa4.interface import _flash_attn_fwd
 
     return _flash_attn_fwd, MlaFwdConfig
 

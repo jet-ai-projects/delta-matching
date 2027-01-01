@@ -31,41 +31,41 @@ from cutlass.utils import ClcDynamicPersistentTileScheduler
 from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
-from quack import copy_utils, layout_utils
+from delta_matching._quack import copy_utils, layout_utils
 
-from flash_attn.cute.paged_kv import PagedKVManager, resolve_paged_token
-from flash_attn.cute.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
-from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
-from flash_attn.cute import utils
+from delta_matching._fa4.paged_kv import PagedKVManager, resolve_paged_token
+from delta_matching._fa4.tensormap_utils import acquire_tensormap, bound_rows, cta_tensormap_slot
+from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
+from delta_matching._fa4 import utils
 from delta_matching.sm100.attention_math_sm100 import LOG2E, P_PAIR_VARIANTS, dm_bwd_c, dm_bwd_dp_scale, dm_bwd_p_pair, dm_bwd_p_pair_mix, dm_bwd_p_pair_poly, dm_bwd_p_pair_poly5, dm_bwd_p_pair_poly6, is_static_mix, p5_uses_poly
 from delta_matching.sm100.cute_ptx_sm100 import bitcast_i32_f32, ceil_f32, clock32, f32_is_subnormal, f32_to_f64_exact, f32_to_f64_fastpath, floor_f32, red_add_u64, tmem_ld_16x64b_x16, tmem_ld_16x64b_x32
 from delta_matching.sm100.fp8_e8m0_scale_sm100 import exp2i_f32, pack_bytes4, pow2_exponent_byte, ue8m0_byte
 from delta_matching.sm100.tcgen05_fence_sm100 import FenceSkipSite, begin_kernel_fences, end_kernel_fences, fence_warp_relay, mark_fenced
-import flash_attn.cute.pipeline as pipeline_custom
+import delta_matching._fa4.pipeline as pipeline_custom
 import cutlass.pipeline as cutlass_pipeline
-from flash_attn.cute.mask import AttentionMask
-from flash_attn.cute.softmax import (
+from delta_matching._fa4.mask import AttentionMask
+from delta_matching._fa4.softmax import (
     SoftmaxSm100,
     apply_score_mod_inner,
     apply_learnable_sink,
     load_learnable_sink,
 )
-from flash_attn.cute.seqlen_info import SeqlenInfoQK
-from flash_attn.cute.block_info import BlockInfo
-from flash_attn.cute.block_sparsity import BlockSparseTensors
-from flash_attn.cute.block_sparse_utils import (
+from delta_matching._fa4.seqlen_info import SeqlenInfoQK
+from delta_matching._fa4.block_info import BlockInfo
+from delta_matching._fa4.block_sparsity import BlockSparseTensors
+from delta_matching._fa4.block_sparse_utils import (
     get_total_block_count,
     produce_block_sparse_loads_sm100,
     softmax_block_sparse_sm100,
     handle_block_sparse_empty_tile_correction_sm100,
 )
-from flash_attn.cute.pack_gqa import PackGQA, pack_gqa_layout
-from flash_attn.cute import mma_sm100_desc as sm100_desc
-from flash_attn.cute import blackwell_helpers as sm100_utils
-from flash_attn.cute.named_barrier import NamedBarrierFwdSm100
+from delta_matching._fa4.pack_gqa import PackGQA, pack_gqa_layout
+from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+from delta_matching._fa4 import blackwell_helpers as sm100_utils
+from delta_matching._fa4.named_barrier import NamedBarrierFwdSm100
 from cutlass.cute import FastDivmodDivisorV2
-from quack.cute_dsl_utils import ParamsBase
-from flash_attn.cute.tile_scheduler import (
+from delta_matching._quack.cute_dsl_utils import ParamsBase
+from delta_matching._fa4.tile_scheduler import (
     SchedulerState,
     SchedulingMode,
     TileSchedulerArguments,
@@ -76,10 +76,10 @@ from flash_attn.cute.tile_scheduler import (
     SingleTileVarlenScheduler,
     DynamicPersistentVarlenScheduler,
 )
-from flash_attn.cute.fa_logging import fa_log, fa_printf
-from flash_attn.cute.utils import smid
-from flash_attn.cute.utils import AuxData
-from flash_attn.cute.config import (
+from delta_matching._fa4.fa_logging import fa_log, fa_printf
+from delta_matching._fa4.utils import smid
+from delta_matching._fa4.utils import AuxData
+from delta_matching._fa4.config import (
     SM100_LAUNCH_REGISTERS,
     SM100_MAX_KV_STAGE,
     SM100_THREADS_PER_CTA,
@@ -143,7 +143,7 @@ def work_q_block(work_m, stage, cta_rank, *, q_stage: int, cta_group_size: int):
     return (work_m * q_stage + stage) * cta_group_size + cta_rank
 
 
-from flash_attn.cute.flash_fwd_sm100 import DescaleTensors  # same class as interface.py builds
+from delta_matching._fa4.flash_fwd_sm100 import DescaleTensors  # same class as interface.py builds
 
 
 class DMPass0Sm100:

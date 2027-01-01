@@ -1,22 +1,19 @@
-from importlib.metadata import PackageNotFoundError, version
+import importlib.util
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from delta_matching.mla import _FA4_VERSION, absorb_query, expand_value, sparse_mla, sparse_mla_reference
+from delta_matching.mla import absorb_query, expand_value, sparse_mla, sparse_mla_reference
 
 
 @pytest.fixture
 def mla_runtime():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("requires SM100")
-    try:
-        installed = version("flash-attn-4")
-    except PackageNotFoundError:
-        installed = None
-    if installed != _FA4_VERSION:
-        pytest.skip(f"requires flash-attn-4=={_FA4_VERSION}")
+    missing = [m for m in ("cutlass", "tvm_ffi") if importlib.util.find_spec(m) is None]
+    if missing:
+        pytest.skip("requires the sm100 runtime (the `sm100` extra); not installed: " + ", ".join(missing))
 
 
 def _oracle(q, k, v, indices, scale, causal):

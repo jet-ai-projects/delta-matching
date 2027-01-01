@@ -18,27 +18,27 @@ from cutlass.pipeline import PipelineAsync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
-from quack import layout_utils
-from flash_attn.cute import utils
-from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
-from flash_attn.cute import copy_utils
-from flash_attn.cute import pipeline
-from flash_attn.cute.bwd_accum_tile import AccumTileOrder, accum_tile_layout
-from flash_attn.cute.config import Sm100BwdRegisters
-from flash_attn.cute.blackwell_helpers import gemm_w_idx, gemm_ptx_w_idx  # noqa
-from flash_attn.cute.mask import AttentionMask
-from flash_attn.cute.pack_gqa import pack_gqa_layout
-from flash_attn.cute.seqlen_info import SeqlenInfoQK, sequence_row_offset
-from flash_attn.cute.block_info import BlockInfo
-from quack.cute_dsl_utils import ParamsBase
-from flash_attn.cute.tile_scheduler import (
+from delta_matching._quack import layout_utils
+from delta_matching._fa4 import utils
+from delta_matching._fa4.cute_dsl_utils import assume_tensor_aligned
+from delta_matching._fa4 import copy_utils
+from delta_matching._fa4 import pipeline
+from delta_matching._fa4.bwd_accum_tile import AccumTileOrder, accum_tile_layout
+from delta_matching._fa4.config import Sm100BwdRegisters
+from delta_matching._fa4.blackwell_helpers import gemm_w_idx, gemm_ptx_w_idx  # noqa
+from delta_matching._fa4.mask import AttentionMask
+from delta_matching._fa4.pack_gqa import pack_gqa_layout
+from delta_matching._fa4.seqlen_info import SeqlenInfoQK, sequence_row_offset
+from delta_matching._fa4.block_info import BlockInfo
+from delta_matching._quack.cute_dsl_utils import ParamsBase
+from delta_matching._fa4.tile_scheduler import (
     TileSchedulerArguments,
     SingleTileScheduler,
     SingleTileLPTBwdScheduler,  # noqa
     SingleTileVarlenScheduler,
 )
 
-from flash_attn.cute.tile_scheduler import WorkTileInfo as _DMWorkTileInfo
+from delta_matching._fa4.tile_scheduler import WorkTileInfo as _DMWorkTileInfo
 
 @dsl_user_op
 def opaque_zero(i: Int32, *, loc=None, ip=None) -> Int32:
@@ -54,8 +54,8 @@ def opaque_zero(i: Int32, *, loc=None, ip=None) -> Int32:
 def gemm_ptx_ss_w_idx(tiled_mma, acc, tCrA, tCrB, sA, sB, A_idx=None, B_idx=None, zero_init=False, cta_group=1, dz=None):
     """SS (both operands smem descriptors) dense MMA over all k-steps: flash_attn.cute.blackwell_helpers.gemm_ptx_w_idx /
     gemm_ptx_partial (non-TS branch, same PTX), plus DM d3nh's optional opaque zero dz."""
-    from flash_attn.cute import mma_sm100_desc as sm100_desc
-    from flash_attn.cute.blackwell_helpers import i64_to_i32x2, _tcgen05_mma_kind
+    from delta_matching._fa4 import mma_sm100_desc as sm100_desc
+    from delta_matching._fa4.blackwell_helpers import i64_to_i32x2, _tcgen05_mma_kind
     rA = tCrA if A_idx is None else tCrA[None, None, None, A_idx]
     rB = tCrB if B_idx is None else tCrB[None, None, None, B_idx]
     sA = sA if A_idx is None else sA[None, None, None, A_idx]
@@ -475,11 +475,11 @@ def dm_dynamic_scheduler(qh: int, hswz: bool, max_ctas: int, n_cons: int):
     return DMDynLPTBwdScheduler
 
 
-from flash_attn.cute import barrier
-from flash_attn.cute.named_barrier import NamedBarrierBwdSm100
-from flash_attn.cute.softmax import apply_score_mod_inner, apply_score_mod_bwd_inner
-from flash_attn.cute.block_sparsity import BlockSparseTensors
-from flash_attn.cute.utils import AuxData
+from delta_matching._fa4 import barrier
+from delta_matching._fa4.named_barrier import NamedBarrierBwdSm100
+from delta_matching._fa4.softmax import apply_score_mod_inner, apply_score_mod_bwd_inner
+from delta_matching._fa4.block_sparsity import BlockSparseTensors
+from delta_matching._fa4.utils import AuxData
 from delta_matching.sm100.attention_math_sm100 import ex2_poly5_2, ex2_poly6_2
 from delta_matching.sm100.bwd_options import d128_options
 from delta_matching.sm100.cute_ptx_sm100 import bitcast_f32_i32, bitcast_i32_f32, clock32, clock64, f32_unary, fence_proxy_async_global, globaltimer, ld_shared_b32, poll_acquire_ge_or_trap, red_add_u64, redux_max_abs_f32, smid, st_shared_b32, tmem_st_x1, tmem_st_x4
@@ -492,7 +492,7 @@ def utils_abs(x):
     return cute.arch.fmax(x, -x)
 
 
-from flash_attn.cute.block_sparse_utils import (
+from delta_matching._fa4.block_sparse_utils import (
     get_total_q_block_count_bwd,
     get_block_sparse_iteration_info_bwd,
     get_m_block_from_iter_bwd,

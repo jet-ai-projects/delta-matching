@@ -9,7 +9,7 @@ order, so all paths give bitwise the same dQ / dK / dV, deterministically and
 without any atomics.
 """
 import torch
-from flash_attn.cute.testing import is_fake_mode
+from delta_matching._fa4.testing import is_fake_mode
 
 from . import bwd_hd256mx
 from . import bwd_hd256kv2

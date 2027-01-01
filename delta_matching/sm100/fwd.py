@@ -9,8 +9,8 @@ import os
 import threading
 
 import torch
-import flash_attn.cute.interface as fi
-from flash_attn.cute import cache_utils, config as fa_config
+import delta_matching._fa4.interface as fi
+from delta_matching._fa4 import cache_utils, config as fa_config
 
 from .dm_fwd_sm100 import DMForwardSm100
 from . import launch_cache_sm100
@@ -165,7 +165,7 @@ def _dm_fwd_slow(q8, k8, v8, qsc, ksc, vsc, causal, over, *, max_logit=None):
             select_fwd_config=_select(fi.select_fwd_config, over, return_max_logit=return_max_logit),
         )
         if poly6:
-            from flash_attn.cute import utils as _fu
+            from delta_matching._fa4 import utils as _fu
 
             # poly6: the FA4 ex2-emulation slots (ex2_emu_freq / ex2_emu_start_frg) use the degree-6 polynomial
             # (ex2_poly6_2: at least as accurate as ex2.approx.ftz on every element metric) - trace-time only

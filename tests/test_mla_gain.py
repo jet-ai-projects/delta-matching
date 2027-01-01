@@ -1,21 +1,19 @@
-from importlib.metadata import PackageNotFoundError, version
+
+import importlib.util
 
 import pytest
 import torch
 
-from delta_matching.mla import _FA4_VERSION, sparse_mla
+from delta_matching.mla import sparse_mla
 
 
 @pytest.mark.parametrize("accumulation", ["fp16", "fp32"])
 def test_sparse_mla_restores_gain_before_casting_dq(accumulation):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
         pytest.skip("requires SM100")
-    try:
-        installed = version("flash-attn-4")
-    except PackageNotFoundError:
-        installed = None
-    if installed != _FA4_VERSION:
-        pytest.skip(f"requires flash-attn-4=={_FA4_VERSION}")
+    missing = [m for m in ("cutlass", "tvm_ffi") if importlib.util.find_spec(m) is None]
+    if missing:
+        pytest.skip("requires the sm100 runtime (the `sm100` extra); not installed: " + ", ".join(missing))
 
     q = torch.zeros((1, 1, 64, 512), device="cuda", dtype=torch.bfloat16, requires_grad=True)
     latent = q.new_zeros((1, 2, 512))
